@@ -62,7 +62,9 @@ llamacpp-top 0.1.0                                      llama.cpp b12633  ·  se
   **KV cache quantisation in force**, and **acceptance broken down by draft position**
 - **Hardware** — GPU load, GTT/VRAM, clocks, power, temperature, CPU temperature, RAM, and
   a **memory split** (weights vs KV + buffers vs free)
-- **Log** — the server's journal tail, severity-coloured
+- **Log** — the server's journal tail, severity-coloured, with **the age of every line**
+  and anything older than two minutes dimmed, so a stale error cannot masquerade as a
+  live one
 - **Events** — model load/unload transitions as the router swaps models
 - **Hints** — short, actionable nudges (acceptance near the break-even point, memory close
   to the ceiling, a slot near its context limit, requests queued)

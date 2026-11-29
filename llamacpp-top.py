@@ -239,6 +239,32 @@ _METRIC = re.compile(r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)"
 _LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
 
 
+LOG_TS = re.compile(r"^(?:\[\d+\]\s+)?(\d+)\.(\d{2})\.(\d{3})\.(\d{3})\s")
+
+
+def log_age(line, svc_up):
+    """Seconds since a llama.cpp log line was written.
+
+    llama.cpp stamps each line with minutes.seconds since the process started, and the
+    service uptime is known, so the age is one subtraction. Returns None if the line has
+    no recognisable stamp. A line from a restarted child can read as older than it is;
+    that errs towards showing something as stale, never as live."""
+    if not svc_up:
+        return None
+    m = LOG_TS.match(line.strip())
+    if not m:
+        return None
+    return max(0, int(svc_up - (int(m.group(1)) * 60 + int(m.group(2)))))
+
+
+def fmt_age(secs):
+    if secs < 60:
+        return "%ds" % secs
+    if secs < 3600:
+        return "%dm" % (secs // 60)
+    return "%dh" % (secs // 3600)
+
+
 def model_weights_bytes(path):
     """Total bytes of a model file, summing shards if the name is sharded."""
     if not path:
@@ -881,6 +907,7 @@ class App:
         log = snap.get("log") or []
         if log:
             lb = []
+            stale_n = 0
             for ln in log:
                 if re.search(r"(^|\s)E\s|error|Error|failed|FAIL|out of memory", ln):
                     col = p.bred
@@ -890,8 +917,19 @@ class App:
                     col = p.bgreen
                 else:
                     col = p.grey
-                lb.append("  " + p.paint(_vtrunc(ln.strip(), w - 4), col))
-            L += self.panel("Log (%s, last %d)" % (self.args.unit, len(lb)), lb, w, p.grey)
+                age = log_age(ln, up)
+                if age is not None and age > 120:
+                    # an old error is history, not news: dim it so the eye goes to
+                    # whatever is actually happening now
+                    col = p.grey
+                    stale_n += 1
+                tag = fmt_age(age) if age is not None else "?"
+                lb.append("  %s %s" % (p.paint("%5s" % tag, p.grey),
+                                       p.paint(_vtrunc(ln.strip(), w - 11), col)))
+            title = "Log (%s, last %d)" % (self.args.unit, len(lb))
+            if stale_n:
+                title += "  -  %d older than 2 min, dimmed" % stale_n
+            L += self.panel(title, lb, w, p.grey)
             L.append("")
 
         # --- hints + events
