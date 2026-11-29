@@ -34,6 +34,13 @@ import urllib.parse
 import urllib.request
 from collections import deque
 
+try:
+    import select
+    import termios
+    import tty
+except ImportError:          # non-POSIX: keyboard control is simply unavailable
+    select = None
+
 # --------------------------------------------------------------------------------------
 # palette / glyphs
 # --------------------------------------------------------------------------------------
@@ -199,6 +206,21 @@ _METRIC = re.compile(r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)"
                      r"(?:\{(?P<labels>.*)\})?\s+"
                      r"(?P<value>[+-]?[0-9.]+(?:[eE][+-]?[0-9]+)?|NaN|[+-]Inf)$")
 _LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
+
+
+def model_weights_bytes(path):
+    """Total bytes of a model file, summing shards if the name is sharded."""
+    if not path:
+        return None
+    try:
+        m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", path)
+        if m:
+            base, _, total = m.groups()
+            n = int(total)
+            return sum(os.path.getsize("%s-%05d-of-%05d.gguf" % (base, i, n)) for i in range(1, n + 1))
+        return os.path.getsize(path)
+    except Exception:
+        return None
 
 
 def slot_next_token(slot):
@@ -397,6 +419,21 @@ class App:
         self.start = time.monotonic()
         self.svc_start = self._svc_start()
         self.last_good = None     # last successful snapshot: a failed poll must not blank the screen
+        self.log_lines = []
+        self.log_age = 0.0
+        self.paused = False
+        self._oldterm = None
+
+    def read_log(self):
+        """Tail the server's journal. Cheap enough to refresh every few seconds."""
+        if self.args.no_log:
+            return []
+        try:
+            r = subprocess.run(["journalctl", "-u", self.args.unit, "-n", str(self.args.log_lines),
+                                "--no-pager", "-o", "cat"], capture_output=True, text=True, timeout=4)
+            return [l for l in r.stdout.splitlines() if l.strip()][-self.args.log_lines:]
+        except Exception:
+            return []
 
     @staticmethod
     def _svc_start():
@@ -434,6 +471,20 @@ class App:
         self.last_loaded = cur
 
         if out["active"]:
+            argv = ((out["active"].get("status") or {}).get("args")) or []
+
+            def flag(name, default=None):
+                if name in argv:
+                    i = argv.index(name)
+                    if i + 1 < len(argv):
+                        return argv[i + 1]
+                return default
+
+            out["cache_k"] = flag("--cache-type-k", "f16")
+            out["cache_v"] = flag("--cache-type-v", "f16")
+            out["ngl"] = flag("--n-gpu-layers")
+            out["weights_bytes"] = model_weights_bytes(flag("--model"))
+        if out["active"]:
             mid = out["active"]["id"]
             try:
                 txt = self.srv.metrics(mid)
@@ -456,6 +507,10 @@ class App:
 
         out["hw"] = self.hw.sample()
         out["uptime"] = time.monotonic() - self.start
+        if time.monotonic() - self.log_age > max(1.0, self.args.interval * 2):
+            self.log_lines = self.read_log()
+            self.log_age = time.monotonic()
+        out["log"] = list(self.log_lines)
         self.last_good = out
         return out
 
@@ -646,9 +701,16 @@ class App:
                 ctx = s.get("n_ctx") or 1
                 frac = used / ctx
                 col = p.red if frac > 0.9 else (p.yellow if frac > 0.6 else p.bgreen)
-                state = p.paint("BUSY", p.byellow) if s.get("is_processing") else p.paint("idle", p.grey)
-                sbody.append("  slot %-2s %s  %s %8s/%-9s" % (
-                    s.get("id"), state, bar(frac, 16, p, col), human(used), human(ctx)))
+                if s.get("is_processing"):
+                    state = p.paint("BUSY", p.byellow)
+                    pp = s.get("n_prompt_tokens_processed") or 0
+                    tot = s.get("n_prompt_tokens") or 0
+                    phase = p.paint("prefill", p.blue) if pp < tot else p.paint("gen    ", p.bgreen)
+                else:
+                    state = p.paint("idle", p.grey)
+                    phase = p.paint("       ", p.grey)
+                sbody.append("  slot %-2s %s %s %s %8s/%-9s" % (
+                    s.get("id"), state, phase, bar(frac, 14, p, col), human(used), human(ctx)))
         else:
             sbody.append(p.paint("  (no /slots data)", p.grey))
         for s in slots:
@@ -706,6 +768,13 @@ class App:
                 col = p.bgreen if op and op > 70 else (p.yellow if op and op > 55 else p.bred)
                 dbody.append("  accepted  %s  %s/%s draft tokens  (%s steps)" % (
                     p.paint("%5.1f%%" % op, col), human(spec["accepted"]), human(spec["draft"]), human(spec["steps"])))
+                if spec["steps"]:
+                    dbody.append("  rate      %s accepted tokens per draft round  (a draft of 2 can "
+                                 "yield at most 3)" % p.paint("%.2f" % (spec["accepted"] / spec["steps"]), p.bblue))
+                dbody.append(p.paint("  KV cache  K %s / V %s   (%s)" % (
+                    snap.get("cache_k"), snap.get("cache_v"),
+                    "quantised - cheaper, slightly lower quality" if "q8" in str(snap.get("cache_k")) + str(snap.get("cache_v"))
+                    else "full precision"), p.grey))
                 if spec["per_pos"]:
                     parts = []
                     for pos, pct in spec["per_pos"]:
@@ -734,6 +803,11 @@ class App:
                 col = p.red if frac > 0.9 else (p.yellow if frac > 0.7 else p.green)
                 hbody.append("  %-5s %s %s / %s" % (hw.get("mem_label") or "mem",
                             bar(frac, 18, p, col), gib(hw["mem_used"]).strip(), gib(hw["mem_total"]).strip()))
+                wb = snap.get("weights_bytes")
+                if wb:
+                    hbody.append(p.paint("  split %s weights  ·  %s KV + buffers  ·  %s free" % (
+                        gib(wb).strip(), gib(max(0, hw["mem_used"] - wb)).strip(),
+                        gib(max(0, hw["mem_total"] - hw["mem_used"])).strip()), p.grey))
                 hbody.append("  hist  %s %s" % (spark(list(self.hist["mem"]), width=18),
                                                p.paint("memory trend", p.grey)))
             parts = []
@@ -760,6 +834,23 @@ class App:
         L += self.panel("Hardware", hbody, w, p.yellow)
         L.append("")
 
+        # --- log tail
+        log = snap.get("log") or []
+        if log:
+            lb = []
+            for ln in log:
+                if re.search(r"(^|\s)E\s|error|Error|failed|FAIL|out of memory", ln):
+                    col = p.bred
+                elif re.search(r"(^|\s)W\s|warn|Warn", ln):
+                    col = p.byellow
+                elif re.search(r"listening|ready|loaded|starting", ln, re.I):
+                    col = p.bgreen
+                else:
+                    col = p.grey
+                lb.append("  " + p.paint(_vtrunc(ln.strip(), w - 4), col))
+            L += self.panel("Log (%s, last %d)" % (self.args.unit, len(lb)), lb, w, p.grey)
+            L.append("")
+
         # --- hints + events
         hints = self.hints(snap, rates)
         if hints:
@@ -778,9 +869,19 @@ class App:
             L.append(p.paint("  one-shot snapshot (--once)  ·  %s"
                              % ("colour on" if p.on else "colour off"), p.grey))
         else:
-            L.append(p.paint("  Ctrl+C to quit  ·  refresh %gs  ·  %s" % (
+            L.append(p.paint("  p pause  ·  r reset history  ·  q quit  ·  refresh %gs  ·  %s" % (
                 self.args.interval, "colour on" if p.on else "colour off"), p.grey))
         return "\n".join(L)
+
+    @staticmethod
+    def _readkey():
+        if not select or not sys.stdin.isatty():
+            return None
+        try:
+            dr, _, _ = select.select([sys.stdin], [], [], 0)
+            return sys.stdin.read(1) if dr else None
+        except Exception:
+            return None
 
     # --- loop -------------------------------------------------------------------------
     def run(self):
@@ -812,27 +913,54 @@ class App:
 
         p = self.pal
         sys.stdout.write("\033[?25l")  # hide cursor
+        if select and sys.stdin.isatty():
+            try:
+                self._oldterm = termios.tcgetattr(sys.stdin)
+                tty.setcbreak(sys.stdin.fileno())
+            except Exception:
+                self._oldterm = None
         try:
             snap = self.poll()
-            self.rates(snap)
+            rates = self.rates(snap)
             self.push_history(snap, {})
             drawn = 0
             while True:
                 t0 = time.monotonic()
-                snap = self.poll()
-                rates = self.rates(snap)
-                self.push_history(snap, rates)
+                if not self.paused:
+                    snap = self.poll()
+                    rates = self.rates(snap)
+                    self.push_history(snap, rates)
                 frame = self.render(snap, rates)
+                if self.paused:
+                    frame += "\n" + p.paint("  PAUSED", p.byellow)
                 # clear + home, single write: no flicker
                 sys.stdout.write("\033[H\033[2J" + frame + "\n")
                 sys.stdout.flush()
                 drawn += 1
                 if self.args.frames and drawn >= self.args.frames:
                     break
-                time.sleep(max(0.2, self.args.interval - (time.monotonic() - t0)))
+                deadline = t0 + self.args.interval
+                while True:                      # keys: p pause  r reset  q quit
+                    k = self._readkey()
+                    if k in ("q", "Q"):
+                        raise KeyboardInterrupt
+                    if k in ("p", "P"):
+                        self.paused = not self.paused
+                    if k in ("r", "R"):
+                        for dq in self.hist.values():
+                            dq.clear()
+                        self.events.clear()
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
         except KeyboardInterrupt:
             pass
         finally:
+            if self._oldterm is not None:
+                try:
+                    termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self._oldterm)
+                except Exception:
+                    pass
             sys.stdout.write("\033[?25h\033[0m\n")
             sys.stdout.flush()
         return 0
@@ -901,6 +1029,10 @@ notes:
     p.add_argument("--force", action="store_true", help="stream even when stdout is not a TTY")
     p.add_argument("--frames", type=int, default=0,
                    help="render N frames then exit (for tests/screenshots; 0 = run until Ctrl+C)")
+    p.add_argument("--unit", default=os.environ.get("LLAMACPP_TOP_UNIT", "llama-server"),
+                   help="systemd unit to tail for the log panel (default llama-server)")
+    p.add_argument("--log-lines", type=int, default=6, help="log lines to show (default 6)")
+    p.add_argument("--no-log", action="store_true", help="hide the log panel")
     p.add_argument("--no-color", dest="color", action="store_false", default=None,
                    help="disable colour")
     p.add_argument("--color", dest="color", action="store_true", help="force colour")

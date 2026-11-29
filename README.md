@@ -6,43 +6,68 @@ it reads the server's own HTTP API plus the host's `sysfs`/`hwmon` and draws in 
 terminal.
 
 ```
-llamacpp-top 0.1.0                              llama.cpp b12633  ·  service up 15m  ·  14:57:56
-────────────────────────────────────────────────────────────────────────────────────────────────
+llamacpp-top 0.1.0                                      llama.cpp b12633  ·  service up 22m  ·  15:05:09
+────────────────────────────────────────────────────────────────────────────────────────────────────────
   model   qwen3.6-35b-a3b-q8  [loaded]  arch in TEXT IMAGE VIDEO  ctx 262,144  VISION SPEC:mtp
   other   gpt-oss-120b-mxfp4 (unloaded)  gpt-oss-20b-q4 (unloaded)  inkling-2-mini-ud-q4 (unloaded)
 
-┌─ Slots ──────────────────────────────────────────────────────────────────────────────────────┐
-│  slot 0  BUSY  ░░░░░░░░░░░░░░░░    1,898/262,144                                             │
-│  slot 1  BUSY  ░░░░░░░░░░░░░░░░    1,838/262,144                                             │
-│  slot 2  BUSY  ░░░░░░░░░░░░░░░░    1,898/262,144                                             │
-│  slot 3  idle  ░░░░░░░░░░░░░░░░      944/262,144                                             │
-│  slot 0 sampling: temp 0.00  top_p 0.95  top_k 20  min_p 0.00  repeat 1.00  max 1200  spec on │
-│  3 running, 0 queued                                                                         │
-└──────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Slots ──────────────────────────────────────────────────────────────────────────────────────────────┐
+│  slot 0  BUSY prefill ░░░░░░░░░░░░░░      879/262,144                                                │
+│  slot 1  BUSY prefill ░░░░░░░░░░░░░░      879/262,144                                                │
+│  slot 2  idle         ░░░░░░░░░░░░░░    1,243/262,144                                                │
+│  slot 3  BUSY prefill ░░░░░░░░░░░░░░      891/262,144                                                │
+│  slot 0 sampling: temp 0.00  top_p 0.95  top_k 20  min_p 0.00  repeat 1.00  max 1500  spec on        │
+│  3 running, 0 queued                                                                                 │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-┌─ Throughput ─────────────────────────────────────────────────────────────────────────────────┐
-│  prompt             984 tok  @     181 tok/s avg                                             │
-│  cache                0 tok    0.0% of prompt tokens served from cache                       │
-│  generated       14,765 tok  @    25.9 tok/s avg                                             │
-│  longest          1,243 tok                                                                  │
-│  right now 87.0 tok/s      ▄▇▅▆▇▇█▇▁▇▆ live, from slot decode counters                       │
-└──────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Throughput ─────────────────────────────────────────────────────────────────────────────────────────┐
+│  prompt           1,515 tok  @     173 tok/s avg                                                     │
+│  cache                0 tok    0.0% of prompt tokens served from cache                               │
+│  generated       29,165 tok  @    26.9 tok/s avg                                                     │
+│  longest          1,243 tok                                                                          │
+│  right now 61.0 tok/s      ▃▁▄█▄▂▁▂▄▁▃▄▄ live, from slot decode counters                             │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-┌─ Speculative decoding ───────────────────────────────────────────────────────────────────────┐
-│  accepted   71.6%  8,678/12,124 draft tokens  (6,065 steps)                                  │
-│  by draft position: pos0  82.8%   pos1  60.2%                                                │
-│  the last position is 23 points below the first - that gap is what a deeper draft has to earn│
-└──────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Speculative decoding ───────────────────────────────────────────────────────────────────────────────┐
+│  accepted   71.2%  17,103/24,036 draft tokens  (12,024 steps)                                        │
+│  rate      1.42 accepted tokens per draft round  (a draft of 2 can yield at most 3)                  │
+│  KV cache  K f16 / V f16   (full precision)                                                          │
+│  by draft position: pos0  82.6%   pos1  59.6%                                                        │
+│  the last position is 23 points below the first - that gap is what a deeper draft has to earn back   │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-┌─ Hardware ───────────────────────────────────────────────────────────────────────────────────┐
-│  GPU   Radeon 8060S Graphics (RADV STRIX_HALO)                                               │
-│  load  ██████████████████  98%                                                               │
-│  GTT   █████████░░░░░░░░░ 62.5 GiB / 120.0 GiB                                               │
-│  pwr   98.7 W  ·  62°C  ·  2900 MHz  ·  mem 937 MHz                                          │
-│  CPU   65°C   load 0.56                                                                      │
-│  RAM   ██████████░░░░░░░░ 67.6 GiB / 124.9 GiB                                               │
-└──────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Hardware ───────────────────────────────────────────────────────────────────────────────────────────┐
+│  GPU   Radeon 8060S Graphics (RADV STRIX_HALO)                                                       │
+│  load  █████████████████░  95%                                                                       │
+│  GTT   █████████░░░░░░░░░ 62.5 GiB / 120.0 GiB                                                       │
+│  split 36.4 GiB weights  ·  26.0 GiB KV + buffers  ·  57.5 GiB free                                  │
+│  pwr   81.0 W  ·  51°C  ·  2900 MHz  ·  mem 937 MHz                                                  │
+│  CPU   50°C   load 0.62                                                                              │
+│  RAM   ██████████░░░░░░░░ 69.8 GiB / 124.9 GiB                                                       │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+┌─ Log (llama-server, last 6) ─────────────────────────────────────────────────────────────────────────┐
+│  [45589] 21.07.933.486 I slot print_timing: id  0 | task 3949 | n_gen =    272, tg =  19.61 t/s, tg_3│
+│  [45589] 21.10.963.423 I slot print_timing: id  0 | task 3949 | n_gen =    332, tg =  19.64 t/s, tg_3│
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
+
+## Features
+
+- **Slots** — per-slot context fill, and the **phase** (idle / prefill / generating), plus the
+  sampling parameters actually in force and whether speculation is on for that request
+- **Throughput** — prompt and generation averages, prompt-cache reuse, longest sequence,
+  and a **live rate with a sparkline** derived from per-slot decode counters
+- **Speculative decoding** — overall acceptance, **accepted tokens per draft round**, the
+  **KV cache quantisation in force**, and **acceptance broken down by draft position**
+- **Hardware** — GPU load, GTT/VRAM, clocks, power, temperature, CPU temperature, RAM, and
+  a **memory split** (weights vs KV + buffers vs free)
+- **Log** — the server's journal tail, severity-coloured
+- **Events** — model load/unload transitions as the router swaps models
+- **Hints** — short, actionable nudges (acceptance near the break-even point, memory close
+  to the ceiling, a slot near its context limit, requests queued)
+- **Keyboard** — `p` pause, `r` reset history, `q` quit
+- **Scriptable** — `--once`, `--json`, `--raw`, `--frames`
 
 ## Why another one
 
@@ -103,7 +128,12 @@ llamacpp-top --key-file /etc/llama/api-key
 | `--once`, `--json` | snapshot mode, optionally as JSON |
 | `--raw` | dump raw metrics and exit |
 | `--frames N` | render N frames then exit (tests, screenshots) |
+| `--unit NAME` | systemd unit to tail for the log panel (default `llama-server`) |
+| `--log-lines N` | log lines to show (default 6) |
+| `--no-log` | hide the log panel |
 | `--no-color` | plain output (also honours `NO_COLOR`) |
+
+While running: **`p`** pause/resume, **`r`** reset history, **`q`** quit (Ctrl+C also works).
 
 When stdout is not a terminal the live view refuses to run — use `--once` (or
 `--force`). This keeps it safe in cron and pipes.
@@ -138,6 +168,29 @@ When stdout is not a terminal the live view refuses to run — use `--once` (or
   SSM layers mixed with full attention) most layers have a *fixed-size* state that does
   not grow with context, so a large context costs far less memory than the layer count
   suggests.
+
+## Prior art and credits
+
+Built after looking at what already exists, and deliberately borrowing the good ideas.
+If you want a different take on the same problem, these are worth your time:
+
+| idea | borrowed from |
+|---|---|
+| per-slot phase (idle / prefill / generating) | [pjl3dm/llama-top](https://github.com/pjl3dm/llama-top) |
+| accepted tokens per draft round | [pjl3dm/llama-top](https://github.com/pjl3dm/llama-top) |
+| showing the KV cache quantisation in force | [pjl3dm/llama-top](https://github.com/pjl3dm/llama-top) |
+| server log tail inside the dashboard | [pjl3dm/llama-top](https://github.com/pjl3dm/llama-top), [TobiaszJ/llama-top](https://github.com/TobiaszJ/llama-top) |
+| keyboard controls (pause, reset) | [TobiaszJ/llama-top](https://github.com/TobiaszJ/llama-top) |
+| memory composition (weights vs KV vs free) | [gradash/llama-server-dashboard](https://github.com/gradash/llama-server-dashboard) |
+| live per-slot sampling parameters | [zerollama-dashboard](https://github.com/jungrok5/zerollama-dashboard) |
+| showing each model's effective launch arguments | [zerollama-dashboard](https://github.com/jungrok5/zerollama-dashboard) |
+| prescriptive tuning hints | [zerollama-dashboard](https://github.com/jungrok5/zerollama-dashboard) |
+| per-model throughput lanes | [lsmtop](https://github.com/chrismarentette/lsmtop), [llm-tps](https://github.com/sjanzon/llm-tps) |
+
+What this adds beyond them: **router mode as the primary case** (`?model=` on `/metrics`
+and `/slots`), **per-draft-position acceptance**, vendor-agnostic hardware with a
+unified-memory (`GTT`) focus, and `--once` / `--json` / `--raw` / `--frames` so it can be
+scripted and tested.
 
 ## Licence
 
