@@ -95,8 +95,11 @@ No dependencies, no build, no virtualenv:
 ```sh
 curl -O https://raw.githubusercontent.com/lawrencesystems/llamacpp-top/main/llamacpp-top.py
 chmod +x llamacpp-top.py
-sudo ./llamacpp-top.py --key-file /etc/llama/api-key
+./llamacpp-top.py
 ```
+
+If your server needs an API key and it sits in a conventional place, it is found
+automatically — no flag, and usually no `sudo`.
 
 Or clone and symlink it onto your PATH:
 
@@ -106,6 +109,22 @@ sudo install -m 755 llamacpp-top/llamacpp-top.py /usr/local/bin/llamacpp-top
 ```
 
 Requires Python 3.8+ and a llama-server started with **`--metrics`**.
+
+### The API key
+
+Looked for in this order, first hit wins:
+
+1. `--key` (literal value)
+2. `--key-file` (any path)
+3. `$LLAMACPP_TOP_KEY`, then `$LLAMACPP_TOP_KEY_FILE`
+4. `/etc/llama/api-key`
+5. `~/.config/llamacpp-top/key`
+6. `~/.config/llama/api-key`
+7. `~/.llama/api-key`
+
+The path it used is shown in the footer, so a discovered key is never a mystery. A
+server with no auth needs no key at all. A `401` is reported as an authentication
+problem with the fix, not as an unreachable server.
 
 ## Usage
 

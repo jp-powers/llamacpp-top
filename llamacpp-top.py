@@ -132,7 +132,37 @@ def spark(values, width=None):
 # --------------------------------------------------------------------------------------
 
 class ServerError(Exception):
-    pass
+    """A failure talking to llama-server, carrying the HTTP status when there was one."""
+
+    def __init__(self, msg, code=None):
+        super().__init__(msg)
+        self.code = code
+
+
+KEY_CANDIDATES = [
+    "/etc/llama/api-key",
+    "~/.config/llamacpp-top/key",
+    "~/.config/llama/api-key",
+    "~/.llama/api-key",
+]
+
+
+def discover_key(explicit=None, explicit_file=None):
+    """Return (key, where_it_came_from). Conventional paths are tried last so an
+    explicit flag always wins, and a box with no auth simply gets None."""
+    if explicit:
+        return explicit, "--key"
+    for cand in ([explicit_file] if explicit_file else []) + KEY_CANDIDATES:
+        if not cand:
+            continue
+        try:
+            with open(os.path.expanduser(cand)) as f:
+                tok = f.read().split()
+            if tok:
+                return tok[0], cand
+        except Exception:
+            continue
+    return None, None
 
 
 class Server:
@@ -154,7 +184,8 @@ class Server:
                 body = r.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             raise ServerError("HTTP %d from %s%s" % (e.code, path,
-                             (" - " + e.read().decode("utf-8", "replace")[:120]) if e.code == 400 else ""))
+                             (" - " + e.read().decode("utf-8", "replace")[:120]) if e.code == 400 else ""),
+                              code=e.code)
         except Exception as e:
             raise ServerError("%s: %s" % (type(e).__name__, e))
         return body if raw else json.loads(body)
@@ -401,13 +432,10 @@ class App:
     def __init__(self, args):
         self.args = args
         self.pal = Palette(args.color)
-        key = args.key
-        if key is None and args.key_file:
-            try:
-                key = open(os.path.expanduser(args.key_file)).read().split()[0]
-            except Exception as e:
-                print("cannot read key file %s: %s" % (args.key_file, e), file=sys.stderr)
-                sys.exit(2)
+        if args.key_file and not os.path.exists(os.path.expanduser(args.key_file)):
+            print("cannot read key file %s: no such file" % args.key_file, file=sys.stderr)
+            sys.exit(2)
+        key, self.key_source = discover_key(args.key, args.key_file)
         self.srv = Server(args.host, args.port, key, timeout=args.timeout)
         self.hw = Hardware()
         self.hist = {"tps": deque(maxlen=args.history), "power": deque(maxlen=args.history),
@@ -423,6 +451,22 @@ class App:
         self.log_age = 0.0
         self.paused = False
         self._oldterm = None
+
+    def _explain(self, e):
+        """Turn an exception into (what happened, what to do). A 401 is NOT 'unreachable'."""
+        code = getattr(e, "code", None)
+        if code in (401, 403):
+            return ("authentication failed (HTTP %d) at %s" % (code, self.srv.base),
+                    "this server requires an API key: pass --key-file <path>, or set "
+                    "LLAMACPP_TOP_KEY / LLAMACPP_TOP_KEY_FILE")
+        if code == 404:
+            return ("HTTP 404 at %s" % self.srv.base,
+                    "reached something that is not llama-server, or the path differs")
+        if "timed out" in str(e).lower():
+            return ("timed out talking to %s" % self.srv.base,
+                    "a large model may still be loading - retry, or raise --timeout")
+        return ("cannot reach llama-server at %s (%s)" % (self.srv.base, e),
+                "check: systemctl status llama-server")
 
     def read_log(self):
         """Tail the server's journal. Cheap enough to refresh every few seconds."""
@@ -453,7 +497,7 @@ class App:
         try:
             ms = self.srv.models()
         except ServerError as e:
-            out["error"] = "llama-server unreachable at %s (%s)" % (self.srv.base, e)
+            out["error"], out["hint"] = self._explain(e)
             return out
 
         loaded = [m for m in ms if (m.get("status") or {}).get("value") == "loaded"]
@@ -643,8 +687,7 @@ class App:
             snap = self.last_good
         elif stale:
             L.append(p.paint("  " + stale, p.bred))
-            L.append(p.paint("  check: systemctl status llama-server   "
-                             "and that --metrics is enabled", p.grey))
+            L.append(p.paint("  " + (snap.get("hint") or "check: systemctl status llama-server"), p.grey))
             return "\n".join(L)
 
         act = snap.get("active")
@@ -869,8 +912,9 @@ class App:
             L.append(p.paint("  one-shot snapshot (--once)  ·  %s"
                              % ("colour on" if p.on else "colour off"), p.grey))
         else:
-            L.append(p.paint("  p pause  ·  r reset history  ·  q quit  ·  refresh %gs  ·  %s" % (
-                self.args.interval, "colour on" if p.on else "colour off"), p.grey))
+            L.append(p.paint("  p pause  ·  r reset history  ·  q quit  ·  refresh %gs  ·  %s%s" % (
+                self.args.interval, "colour on" if p.on else "colour off",
+                ("  ·  key from %s" % self.key_source) if self.key_source else ""), p.grey))
         return "\n".join(L)
 
     @staticmethod
