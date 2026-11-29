@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+"""llamacpp-top — a top-style TUI for llama.cpp servers, router mode included.
+
+Single file, standard library only, no web server and no extra port: it reads the
+server's own HTTP API and the host's sysfs/hwmon, and draws in your terminal.
+
+    llamacpp-top                 live dashboard (Ctrl+C to quit)
+    llamacpp-top --once          one snapshot, plain, for scripts/cron
+    llamacpp-top --raw           dump raw Prometheus metrics for the loaded model
+    llamacpp-top -i 1            refresh every second
+
+Why another one: llama-server in ROUTER mode requires ?model=<id> on /metrics and
+/slots, which most monitors get wrong (they see HTTP 400). This treats router mode as
+the primary case. It also shows speculative-decoding acceptance PER DRAFT POSITION
+(from spec_decode_num_accepted_tokens_per_pos_total), which is the number you tune
+--spec-draft-n-max with, and it never invents hardware readings it cannot get.
+
+Licence: MIT.
+"""
+
+__version__ = "0.1.0"
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+
+# --------------------------------------------------------------------------------------
+# palette / glyphs
+# --------------------------------------------------------------------------------------
+
+class Palette:
+    """ANSI colour, or a no-op when colour is off (pipes, --no-color, NO_COLOR)."""
+
+    def __init__(self, enabled: bool):
+        self.on = enabled
+        self.reset = self._c("\033[0m")
+        self.bold = self._c("\033[1m")
+        self.dim = self._c("\033[2m")
+        self.red = self._c("\033[31m")
+        self.green = self._c("\033[32m")
+        self.yellow = self._c("\033[33m")
+        self.blue = self._c("\033[34m")
+        self.magenta = self._c("\033[35m")
+        self.cyan = self._c("\033[36m")
+        self.grey = self._c("\033[90m")
+        self.bred = self._c("\033[91m")
+        self.bgreen = self._c("\033[92m")
+        self.byellow = self._c("\033[93m")
+        self.bblue = self._c("\033[94m")
+
+    def _c(self, code):
+        return code if self.on else ""
+
+    def paint(self, text, colour):
+        return "%s%s%s" % (colour, text, self.reset) if self.on else text
+
+
+def human(n):
+    """183517 -> '183,517'; 12000 -> '12,000'."""
+    try:
+        return "{:,}".format(int(n))
+    except Exception:
+        return str(n)
+
+
+def gib(b, width=6):
+    try:
+        return "%*.1f GiB" % (width, b / 1073741824)
+    except Exception:
+        return " " * width + "GiB"
+
+
+def dur(seconds):
+    """3700 -> '1h 1m'; 90000 -> '1d 1h 0m'."""
+    try:
+        s = int(seconds)
+    except Exception:
+        return "?"
+    d, rem = divmod(s, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    if d:
+        return "%dd %dh %dm" % (d, h, m)
+    if h:
+        return "%dh %dm" % (h, m)
+    return "%dm" % m
+
+
+def bar(frac, width=18, pal=None, colour=None, filled="█", empty="░"):
+    frac = 0.0 if frac is None else max(0.0, min(1.0, frac))
+    n = int(round(frac * width))
+    s = filled * n + empty * (width - n)
+    if pal and pal.on and colour:
+        return pal.paint(s, colour)
+    return s
+
+
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def spark(values, width=None):
+    """Block-character sparkline. Values are normalised to their own range."""
+    vals = [v for v in values if isinstance(v, (int, float))]
+    if not vals:
+        return ""
+    if width and len(vals) > width:
+        vals = vals[-width:]
+    lo, hi = min(vals), max(vals)
+    span = (hi - lo) or 1.0
+    return "".join(SPARK[min(len(SPARK) - 1, int((v - lo) / span * (len(SPARK) - 1)))] for v in vals)
+
+
+# --------------------------------------------------------------------------------------
+# HTTP client
+# --------------------------------------------------------------------------------------
+
+class ServerError(Exception):
+    pass
+
+
+class Server:
+    """llama-server client that works in both single-model and router mode."""
+
+    def __init__(self, host="127.0.0.1", port=8080, key=None, timeout=5.0):
+        self.base = "http://%s:%d" % (host, port)
+        self.key = key
+        self.timeout = timeout
+
+    def get(self, path, params=None, raw=False, timeout=None):
+        url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        headers = {"User-Agent": "llamacpp-top/%s" % __version__}
+        if self.key:
+            headers["Authorization"] = "Bearer " + self.key
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+                body = r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            raise ServerError("HTTP %d from %s%s" % (e.code, path,
+                             (" - " + e.read().decode("utf-8", "replace")[:120]) if e.code == 400 else ""))
+        except Exception as e:
+            raise ServerError("%s: %s" % (type(e).__name__, e))
+        return body if raw else json.loads(body)
+
+    # --- endpoints -------------------------------------------------------------------
+    def models(self):
+        return self.get("/v1/models")["data"]
+
+    def props(self):
+        return self.get("/props")
+
+    def metrics(self, model=None):
+        """Router mode needs ?model=; single-model mode does not. Try the one that fits."""
+        if model:
+            try:
+                return self.get("/metrics", {"model": model}, raw=True)
+            except ServerError as e:
+                if "400" not in str(e):
+                    raise
+        return self.get("/metrics", raw=True)
+
+    def slots(self, model=None):
+        if model:
+            try:
+                return self.get("/slots", {"model": model})
+            except ServerError as e:
+                if "400" not in str(e):
+                    raise
+        return self.get("/slots")
+
+    # --- convenience -----------------------------------------------------------------
+    def loaded(self):
+        return [m["id"] for m in self.models() if (m.get("status") or {}).get("value") == "loaded"]
+
+    def active_model(self):
+        """The model to report on: the loaded one, else the first known."""
+        ms = self.models()
+        for m in ms:
+            if (m.get("status") or {}).get("value") == "loaded":
+                return m
+        return ms[0] if ms else None
+
+
+# --------------------------------------------------------------------------------------
+# Prometheus text parsing
+# --------------------------------------------------------------------------------------
+
+_METRIC = re.compile(r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)"
+                     r"(?:\{(?P<labels>.*)\})?\s+"
+                     r"(?P<value>[+-]?[0-9.]+(?:[eE][+-]?[0-9]+)?|NaN|[+-]Inf)$")
+_LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
+
+
+def slot_next_token(slot):
+    """next_token is an ARRAY in llama.cpp (a list of dicts), not a dict.
+    Be tolerant of both shapes and of null, because getting this wrong silently
+    kills every derived rate."""
+    nt = slot.get("next_token")
+    if isinstance(nt, list):
+        return nt[0] if nt and isinstance(nt[0], dict) else {}
+    return nt if isinstance(nt, dict) else {}
+
+
+def parse_prometheus(text):
+    """-> (scalars {name: float}, series {(name, frozenset(labels)): float})."""
+    scalars, series = {}, {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _METRIC.match(line)
+        if not m:
+            continue
+        name = m.group("name").replace("llamacpp:", "")
+        try:
+            val = float(m.group("value"))
+        except ValueError:
+            continue
+        labels = dict(_LABEL.findall(m.group("labels") or ""))
+        scalars[name] = val
+        if labels:
+            series[(name, frozenset(labels.items()))] = val
+    return scalars, series
+
+
+# --------------------------------------------------------------------------------------
+# hardware — vendor-agnostic, degrades to 'unavailable' rather than lying
+# --------------------------------------------------------------------------------------
+
+def _rd(path, cast=float, default=None):
+    try:
+        with open(path) as f:
+            return cast(f.read().strip())
+    except Exception:
+        return default
+
+
+def _hwmon(name):
+    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+        if _rd(d + "/name", str) == name:
+            return d
+    return None
+
+
+class Hardware:
+    """AMD / NVIDIA / Intel GPU + CPU + RAM, best-effort. Missing pieces stay None."""
+
+    def __init__(self):
+        self.vendor = None
+        self.gpu_name = None
+        self.card = None
+        self.nv = None
+        self.cpu_hwmon = _hwmon("k10temp") or _hwmon("coretemp") or _hwmon("zenpower")
+        self._detect()
+
+    def _detect(self):
+        # AMD (amdgpu): the card that owns gpu_busy_percent
+        for card in sorted(glob.glob("/sys/class/drm/card[0-9]*")):
+            if os.path.exists(card + "/device/gpu_busy_percent"):
+                self.vendor, self.card = "amd", card + "/device"
+                break
+        if self.vendor:
+            self.gpu_name = self._gpu_name()
+            return
+        # NVIDIA
+        if shutil.which("nvidia-smi"):
+            try:
+                out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                                     capture_output=True, text=True, timeout=3).stdout.strip()
+                if out:
+                    self.vendor, self.gpu_name = "nvidia", out.splitlines()[0]
+            except Exception:
+                pass
+
+    @staticmethod
+    def _gpu_name():
+        """Best-effort GPU name: lspci, then vulkaninfo, then a generic label."""
+        try:
+            out = subprocess.run(["lspci", "-mm", "-d", "::0300"], capture_output=True,
+                                 text=True, timeout=3).stdout
+            names = re.findall(r'"([^"]*)"', out)
+            # lspci -mm order: "class" "vendor" "device" [rev] "subvendor" "subdevice"
+            for cand in ((names[2] if len(names) > 2 else None),
+                         (names[1] if len(names) > 1 else None)):
+                if cand and not re.match(r"^(Device|Unknown|VGA)", cand):
+                    return re.sub(r"Advanced Micro Devices, Inc\.? \[AMD/ATI\]", "AMD", cand).strip()
+        except Exception:
+            pass
+        if shutil.which("vulkaninfo"):
+            try:
+                out = subprocess.run(["vulkaninfo", "--summary"], capture_output=True,
+                                     text=True, timeout=8).stdout
+                m = re.search(r"deviceName\s*=\s*(.+)", out)
+                if m:
+                    return m.group(1).strip()
+            except Exception:
+                pass
+        return "AMD GPU"
+
+    def sample(self):
+        d = {"vendor": self.vendor, "gpu_name": self.gpu_name,
+             "busy": None, "mem_used": None, "mem_total": None, "mem_label": None,
+             "power": None, "temp": None, "sclk": None, "mclk": None,
+             "cpu_temp": None, "ram_used": None, "ram_total": None, "load": None,
+             "cpu_pct": None, "procs": None}
+
+        if self.vendor == "amd" and self.card:
+            d["busy"] = _rd(self.card + "/gpu_busy_percent", int)
+            gtt_u, gtt_t = _rd(self.card + "/mem_info_gtt_used", int), _rd(self.card + "/mem_info_gtt_total", int)
+            vram_u, vram_t = _rd(self.card + "/mem_info_vram_used", int), _rd(self.card + "/mem_info_vram_total", int)
+            # GTT is the meaningful pool on a unified-memory APU; VRAM is the small carve-out.
+            if gtt_t:
+                d.update(mem_used=gtt_u, mem_total=gtt_t, mem_label="GTT")
+            elif vram_t:
+                d.update(mem_used=vram_u, mem_total=vram_t, mem_label="VRAM")
+            d["vram_used"], d["vram_total"] = vram_u, vram_t
+            for name, key in (("sclk", "pp_dpm_sclk"), ("mclk", "pp_dpm_mclk")):
+                try:
+                    for line in open(self.card + "/" + key):
+                        if line.rstrip().endswith("*"):
+                            d[name] = int(re.search(r"(\d+)Mhz", line).group(1))
+                except Exception:
+                    pass
+            for hw in glob.glob(self.card + "/hwmon/hwmon*"):
+                pw = _rd(hw + "/power1_average") or _rd(hw + "/power1_input")
+                if pw is not None:
+                    d["power"] = pw / 1e6
+                t = _rd(hw + "/temp1_input")
+                if t is not None:
+                    d["temp"] = t / 1000.0
+                break
+
+        elif self.vendor == "nvidia":
+            try:
+                q = "utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu,clocks.sm"
+                out = subprocess.run(["nvidia-smi", "--query-gpu=" + q, "--format=csv,noheader,nounits"],
+                                     capture_output=True, text=True, timeout=4).stdout.strip()
+                f = [x.strip() for x in out.splitlines()[0].split(",")]
+                d.update(busy=int(float(f[0])), mem_used=int(float(f[1])) * 1048576,
+                         mem_total=int(float(f[2])) * 1048576, mem_label="VRAM",
+                         power=float(f[3]), temp=float(f[4]), sclk=int(float(f[5])))
+            except Exception:
+                pass
+
+        if self.cpu_hwmon:
+            d["cpu_temp"] = (_rd(self.cpu_hwmon + "/temp1_input") or 0) / 1000.0
+
+        try:
+            mem = {}
+            for line in open("/proc/meminfo"):
+                k, v = line.split(":")
+                mem[k] = int(v.split()[0]) * 1024
+            d["ram_total"] = mem.get("MemTotal")
+            d["ram_used"] = mem.get("MemTotal", 0) - mem.get("MemAvailable", 0)
+        except Exception:
+            pass
+        try:
+            d["load"] = os.getloadavg()[0]
+        except Exception:
+            pass
+        return d
+
+
+# --------------------------------------------------------------------------------------
+# the dashboard
+# --------------------------------------------------------------------------------------
+
+class App:
+    def __init__(self, args):
+        self.args = args
+        self.pal = Palette(args.color)
+        key = args.key
+        if key is None and args.key_file:
+            try:
+                key = open(os.path.expanduser(args.key_file)).read().split()[0]
+            except Exception as e:
+                print("cannot read key file %s: %s" % (args.key_file, e), file=sys.stderr)
+                sys.exit(2)
+        self.srv = Server(args.host, args.port, key, timeout=args.timeout)
+        self.hw = Hardware()
+        self.hist = {"tps": deque(maxlen=args.history), "power": deque(maxlen=args.history),
+                     "mem": deque(maxlen=args.history), "temp": deque(maxlen=args.history),
+                     "busy": deque(maxlen=args.history)}
+        self.events = deque(maxlen=6)
+        self.prev = None          # previous counters for delta rates
+        self.last_loaded = None
+        self.start = time.monotonic()
+        self.svc_start = self._svc_start()
+        self.frozen = {}          # last good values, so one failed poll does not blank the screen
+
+    @staticmethod
+    def _svc_start():
+        """Monotonic time the llama-server unit became active, or None."""
+        try:
+            ts = subprocess.run(["systemctl", "show", "llama-server",
+                                 "-p", "ActiveEnterTimestampMonotonic", "--value"],
+                                capture_output=True, text=True, timeout=3).stdout.strip()
+            return int(ts) / 1e6 if ts else None
+        except Exception:
+            return None
+
+    # --- one poll ---------------------------------------------------------------------
+    def poll(self):
+        """Collect everything; never raise — fill what we can and note what we cannot."""
+        out = {"ts": time.time(), "error": None}
+        try:
+            ms = self.srv.models()
+        except ServerError as e:
+            out["error"] = "llama-server unreachable at %s (%s)" % (self.srv.base, e)
+            return out
+
+        loaded = [m for m in ms if (m.get("status") or {}).get("value") == "loaded"]
+        out["models"] = ms
+        out["loaded"] = loaded
+        out["active"] = loaded[0] if loaded else (ms[0] if ms else None)
+
+        # load/unload events
+        cur = {m["id"] for m in loaded}
+        if self.last_loaded is not None and cur != self.last_loaded:
+            for mid in cur - self.last_loaded:
+                self.events.appendleft((time.strftime("%H:%M:%S"), "loaded", mid))
+            for mid in self.last_loaded - cur:
+                self.events.appendleft((time.strftime("%H:%M:%S"), "unloaded", mid))
+        self.last_loaded = cur
+
+        if out["active"]:
+            mid = out["active"]["id"]
+            try:
+                txt = self.srv.metrics(mid)
+                out["scalars"], out["series"] = parse_prometheus(txt)
+            except ServerError as e:
+                out["metrics_error"] = str(e)
+                out["scalars"], out["series"] = {}, {}
+            try:
+                out["slots"] = self.srv.slots(mid)
+            except ServerError:
+                out["slots"] = None
+            # The Prometheus counters only advance when a request COMPLETES, so they
+            # freeze during an in-flight generation. The per-slot n_decoded counter
+            # advances continuously, so that is what a live rate must be built from.
+            dec = {}
+            for s in (out.get("slots") or []):
+                if s.get("is_processing"):
+                    dec[(s.get("id"), s.get("id_task"))] = slot_next_token(s).get("n_decoded") or 0
+            out["slot_decoded"] = dec
+
+        out["hw"] = self.hw.sample()
+        out["uptime"] = time.monotonic() - self.start
+        return out
+
+    def rates(self, snap):
+        """Engine-reported rates over the interval, from counter deltas."""
+        sc = snap.get("scalars") or {}
+        r = {}
+        if self.prev:
+            p = self.prev.get("scalars") or {}
+            dgen = sc.get("tokens_predicted_total", 0) - p.get("tokens_predicted_total", 0)
+            dgens = sc.get("tokens_predicted_seconds_total", 0) - p.get("tokens_predicted_seconds_total", 0)
+            dpp = sc.get("prompt_tokens_total", 0) - p.get("prompt_tokens_total", 0)
+            dpps = sc.get("prompt_seconds_total", 0) - p.get("prompt_seconds_total", 0)
+            ddraft = sc.get("spec_decode_num_draft_tokens_total", 0) - p.get("spec_decode_num_draft_tokens_total", 0)
+            dacc = sc.get("spec_decode_num_accepted_tokens_total", 0) - p.get("spec_decode_num_accepted_tokens_total", 0)
+            if dgens > 0:
+                r["gen_tps"] = dgen / dgens
+            if dpps > 0:
+                r["pp_tps"] = dpp / dpps
+            r["interval_drafts"] = ddraft
+            r["interval_accept"] = dacc
+            if ddraft > 0:
+                r["interval_accept_pct"] = 100.0 * dacc / ddraft
+            # live rate from slots (works mid-generation, unlike the counters above)
+            cur, prv = snap.get("slot_decoded") or {}, self.prev.get("slot_decoded") or {}
+            dt = snap.get("ts", 0) - self.prev.get("ts", 0)
+            if dt > 0:
+                moved = sum(v - prv[k] for k, v in cur.items() if k in prv and v >= prv[k])
+                if moved > 0:
+                    r["live_tps"] = moved / dt
+        self.prev = snap
+        return r
+
+    def push_history(self, snap, rates):
+        h = snap.get("hw") or {}
+        self.hist["tps"].append(rates.get("live_tps") or rates.get("gen_tps"))
+        self.hist["power"].append(h.get("power"))
+        self.hist["mem"].append(h.get("mem_used"))
+        self.hist["temp"].append(h.get("temp"))
+        busy = 0
+        for s in (snap.get("slots") or []):
+            if s.get("is_processing"):
+                busy += 1
+        self.hist["busy"].append(busy)
+
+    # --- derived figures --------------------------------------------------------------
+    @staticmethod
+    def spec_breakdown(snap):
+        """Overall acceptance plus per-draft-position, from the per-pos counter series."""
+        sc = snap.get("scalars") or {}
+        series = snap.get("series") or {}
+        draft = sc.get("spec_decode_num_draft_tokens_total", 0)
+        acc = sc.get("spec_decode_num_accepted_tokens_total", 0)
+        drafts = sc.get("spec_decode_num_drafts_total", 0)
+        per_pos = []
+        for (name, labels), val in series.items():
+            if name == "spec_decode_num_accepted_tokens_per_pos_total":
+                lab = dict(labels)
+                if "position" in lab:
+                    per_pos.append((int(lab["position"]), val))
+        per_pos.sort()
+        return {"draft": draft, "accepted": acc, "steps": drafts,
+                "overall_pct": (100.0 * acc / draft) if draft else None,
+                "per_pos": [(p, (100.0 * v / drafts) if drafts else None) for p, v in per_pos]}
+
+    @staticmethod
+    def hints(snap, rates):
+        """Plain-language nudges — the zerollama idea, kept short and only when actionable."""
+        h = []
+        sc = snap.get("scalars") or {}
+        hw = snap.get("hw") or {}
+        spec = App.spec_breakdown(snap)
+        if spec["overall_pct"] is not None:
+            if spec["overall_pct"] < 55:
+                h.append(("warn", "draft acceptance %.0f%% is near the ~55%% break-even; "
+                                  "try --spec-draft-n-max 1" % spec["overall_pct"]))
+            elif spec["overall_pct"] > 90 and len(spec["per_pos"]) and spec["per_pos"][-1][1] and spec["per_pos"][-1][1] > 80:
+                h.append(("ok", "acceptance %.0f%% stays high at the deepest draft position "
+                                "(%s) - a deeper --spec-draft-n-max may pay"
+                          % (spec["overall_pct"],
+                             ", ".join("pos%d %.0f%%" % (p, v) for p, v in spec["per_pos"] if v is not None))))
+        if hw.get("mem_used") and hw.get("mem_total") and hw["mem_used"] / hw["mem_total"] > 0.9:
+            h.append(("warn", "%s at %.0f%% - close to the ceiling; loading another model will evict"
+                      % (hw.get("mem_label") or "memory", 100 * hw["mem_used"] / hw["mem_total"])))
+        for s in (snap.get("slots") or []):
+            ctx = s.get("n_ctx") or 0
+            used = (s.get("n_prompt_tokens") or 0) + ((s.get("next_token") or {}) or {}).get("n_decoded", 0) \
+                if isinstance(s.get("next_token"), dict) else (s.get("n_prompt_tokens") or 0)
+            if ctx and used / ctx > 0.9:
+                h.append(("warn", "slot %s is at %.0f%% of its context" % (s.get("id"), 100 * used / ctx)))
+                break
+        if sc.get("requests_deferred", 0):
+            h.append(("warn", "%d request(s) queued - all slots busy; raise --parallel for more agents"
+                      % int(sc["requests_deferred"])))
+        if rates.get("interval_accept_pct") is not None and rates["interval_accept_pct"] < 20 and rates.get("interval_drafts", 0) > 50:
+            h.append(("warn", "acceptance collapsed to %.0f%% this interval - the draft is off-distribution "
+                              "for this workload" % rates["interval_accept_pct"]))
+        return h
+
+    # --- rendering --------------------------------------------------------------------
+    def panel(self, title, body, width, colour=None):
+        """Box-drawn panel; body is a list of already-formatted strings."""
+        p = self.pal
+        inner = width - 2
+        t = "─ %s " % title
+        top = "┌" + t + "─" * max(0, inner - len(t)) + "┐"
+        bot = "└" + "─" * inner + "┘"
+        if p.on:
+            top = p.paint(top, colour or p.grey)
+            bot = p.paint(bot, colour or p.grey)
+        lines = [top]
+        for b in body:
+            if _vlen(b) > inner:
+                b = _vtrunc(b, inner - 1) + "…" + (p.reset if p.on else "")
+            pad = inner - _vlen(b)
+            lines.append("│" + b + " " * max(0, pad) + "│")
+        lines.append(bot)
+        return lines
+
+    def render(self, snap, rates):
+        p = self.pal
+        w = max(72, min(self.args.width or shutil.get_terminal_size((100, 30)).columns, 160))
+        L = []
+
+        # --- header
+        if snap.get("error"):
+            L.append(p.paint("  " + snap["error"], p.bred))
+            L.append(p.paint("  check: systemctl status llama-server   "
+                             "and that --metrics is enabled", p.grey))
+            return "\n".join(L)
+
+        act = snap.get("active")
+        loaded = snap.get("loaded") or []
+        hw = snap.get("hw") or {}
+        sc = snap.get("scalars") or {}
+        ver = _rd("/opt/llama.cpp/VERSION", str, "") or ""
+        head = "llamacpp-top %s" % __version__
+        up = (time.clock_gettime(time.CLOCK_MONOTONIC) - self.svc_start) if self.svc_start else snap.get("uptime", 0)
+        right = "%s%s  ·  service up %s  ·  %s" % ("llama.cpp " if ver else "", ver,
+                                                   dur(up), time.strftime("%H:%M:%S"))
+        L.append(p.paint(head, p.bold) + " " * max(1, w - len(head) - len(right)) + p.paint(right, p.grey))
+        L.append(p.paint("─" * w, p.grey))
+
+        # --- model line
+        if act:
+            st = (act.get("status") or {}).get("value", "?")
+            tags = ",".join(act.get("tags") or [])
+            ctx = act.get("context_length")
+            arch_raw = act.get("architecture")
+            if isinstance(arch_raw, dict):
+                mods = arch_raw.get("input_modalities") or []
+                arch = "in " + " ".join(str(m).upper() for m in mods) if mods else "?"
+            else:
+                arch = str(arch_raw or "?")
+            flags = []
+            args = (act.get("status") or {}).get("args") or []
+            if "--mmproj" in args:
+                flags.append(p.paint("VISION", p.magenta))
+            if "--spec-type" in args:
+                i = args.index("--spec-type")
+                stype = args[i + 1] if i + 1 < len(args) else "?"
+                if stype != "none":
+                    flags.append(p.paint("SPEC:" + stype.replace("draft-", ""), p.cyan))
+            L.append("  model   %s  %s  arch %s  ctx %s%s" % (
+                p.paint(act["id"], p.bgreen if st == "loaded" else p.yellow), p.paint("[" + st + "]", p.grey),
+                arch, human(ctx) if ctx else "?",
+                ("  " + " ".join(flags)) if flags else ""))
+        others = [m["id"] + " (" + ((m.get("status") or {}).get("value") or "?") + ")"
+                  for m in (snap.get("models") or []) if m not in loaded]
+        if others:
+            L.append(p.paint("  other   " + "  ".join(others)[:w - 12], p.grey))
+        L.append("")
+
+        # --- slots panel
+        slots = snap.get("slots") or []
+        sbody = []
+        if slots:
+            for s in slots:
+                nt = slot_next_token(s)
+                used = (s.get("n_prompt_tokens") or 0) + (nt.get("n_decoded", 0) or 0)
+                ctx = s.get("n_ctx") or 1
+                frac = used / ctx
+                col = p.red if frac > 0.9 else (p.yellow if frac > 0.6 else p.bgreen)
+                state = p.paint("BUSY", p.byellow) if s.get("is_processing") else p.paint("idle", p.grey)
+                sbody.append("  slot %-2s %s  %s %8s/%-9s" % (
+                    s.get("id"), state, bar(frac, 16, p, col), human(used), human(ctx)))
+        else:
+            sbody.append(p.paint("  (no /slots data)", p.grey))
+        for s in slots:
+            pr = s.get("params")
+            if s.get("is_processing") and isinstance(pr, dict):
+                sbody.append(p.paint(
+                    "  slot %s sampling: temp %.2f  top_p %.2f  top_k %d  min_p %.2f  repeat %.2f  "
+                    "max %s  spec %s" % (
+                        s.get("id"), pr.get("temperature", 0) or 0, pr.get("top_p", 0) or 0,
+                        pr.get("top_k", 0) or 0, pr.get("min_p", 0) or 0,
+                        pr.get("repeat_penalty", 0) or 0, pr.get("max_tokens"),
+                        "on" if s.get("speculative") else "off"), p.grey))
+                break
+        sc_running = int(sc.get("requests_processing", 0))
+        sc_q = int(sc.get("requests_deferred", 0))
+        sbody.append("  %s running, %s queued" % (p.paint(str(sc_running), p.bgreen if sc_running else p.grey),
+                                                   p.paint(str(sc_q), p.byellow if sc_q else p.grey)))
+        L += self.panel("Slots", sbody, w, p.blue)
+        L.append("")
+
+        # --- throughput + spec decode
+        if sc:
+            pp = sc.get("prompt_tokens_total", 0)
+            pc = sc.get("prompt_tokens_cached_total", 0)
+            gen = sc.get("tokens_predicted_total", 0)
+            pps = pp / sc["prompt_seconds_total"] if sc.get("prompt_seconds_total") else 0
+            gps = gen / sc["tokens_predicted_seconds_total"] if sc.get("tokens_predicted_seconds_total") else 0
+            hit = 100.0 * pc / (pp + pc) if (pp + pc) else 0
+            tbody = [
+                "  prompt    %12s tok  @ %7.0f tok/s avg" % (human(pp), pps),
+                "  cache     %12s tok  %5.1f%% of prompt tokens served from cache" % (human(pc), hit),
+                "  generated %12s tok  @ %7.1f tok/s avg" % (human(gen), gps),
+                "  longest   %12s tok" % human(sc.get("n_tokens_max", 0)),
+            ]
+            sparkline = spark(list(self.hist["tps"]), width=min(40, w - 34))
+            if rates.get("live_tps") is not None:
+                tbody.append("  right now %12s      %s %s" % (
+                    p.paint("%.1f tok/s" % rates["live_tps"], p.bgreen), sparkline,
+                    p.paint("live, from slot decode counters", p.grey)))
+            elif sc.get("requests_processing", 0):
+                tbody.append("  right now %12s      %s %s" % (
+                    p.paint("generating", p.byellow), sparkline,
+                    p.paint("(rate appears after the first interval)", p.grey)))
+            elif rates.get("gen_tps") is not None:
+                tbody.append("  %s %s" % (sparkline,
+                    p.paint("last interval: %.1f tok/s (counters advance on completion only)"
+                            % rates["gen_tps"], p.grey)))
+            L += self.panel("Throughput", tbody, w, p.green)
+            L.append("")
+
+            spec = self.spec_breakdown(snap)
+            dbody = []
+            if spec["draft"]:
+                op = spec["overall_pct"]
+                col = p.bgreen if op and op > 70 else (p.yellow if op and op > 55 else p.bred)
+                dbody.append("  accepted  %s  %s/%s draft tokens  (%s steps)" % (
+                    p.paint("%5.1f%%" % op, col), human(spec["accepted"]), human(spec["draft"]), human(spec["steps"])))
+                if spec["per_pos"]:
+                    parts = []
+                    for pos, pct in spec["per_pos"]:
+                        parts.append("pos%d %s" % (pos, ("%5.1f%%" % pct) if pct is not None else "  n/a"))
+                    dbody.append("  by draft position: " + "   ".join(parts))
+                    if len(spec["per_pos"]) > 1:
+                        drop = (spec["per_pos"][0][1] or 0) - (spec["per_pos"][-1][1] or 0)
+                        dbody.append(p.paint("  the last position is %.0f points below the first - that gap is "
+                                             "what a deeper draft has to earn back" % drop, p.grey))
+            else:
+                dbody.append(p.paint("  no speculation active on this model (spec-type = none)", p.grey))
+                dbody.append(p.paint("  for a model whose GGUF has MTP heads, spec-type = draft-mtp is "
+                                     "near-free speed", p.grey))
+            L += self.panel("Speculative decoding", dbody, w, p.cyan)
+            L.append("")
+
+        # --- hardware
+        hbody = []
+        if hw.get("gpu_name"):
+            hbody.append("  GPU   %s" % hw["gpu_name"])
+            if hw.get("busy") is not None:
+                col = p.red if hw["busy"] > 85 else (p.yellow if hw["busy"] > 40 else p.green)
+                hbody.append("  load  %s %3d%%" % (bar(hw["busy"] / 100, 18, p, col), hw["busy"]))
+            if len(self.hist["mem"]) > 1 and hw.get("mem_used"):
+                frac = hw["mem_used"] / hw["mem_total"]
+                col = p.red if frac > 0.9 else (p.yellow if frac > 0.7 else p.green)
+                hbody.append("  %-5s %s %s / %s" % (hw.get("mem_label") or "mem",
+                            bar(frac, 18, p, col), gib(hw["mem_used"]).strip(), gib(hw["mem_total"]).strip()))
+                hbody.append("  hist  %s %s" % (spark(list(self.hist["mem"]), width=18),
+                                               p.paint("memory trend", p.grey)))
+            parts = []
+            if hw.get("power") is not None:
+                parts.append(p.paint("%.1f W" % hw["power"], p.byellow))
+            if hw.get("temp") is not None:
+                parts.append(p.paint("%.0f°C" % hw["temp"], p.red if hw["temp"] > 85 else p.green))
+            if hw.get("sclk"):
+                parts.append("%d MHz" % hw["sclk"])
+            if hw.get("mclk"):
+                parts.append("mem %d MHz" % hw["mclk"])
+            if parts:
+                hbody.append("  pwr   " + "  ·  ".join(parts))
+        else:
+            hbody.append(p.paint("  no GPU telemetry found (AMD sysfs / nvidia-smi absent)", p.grey))
+        if hw.get("cpu_temp") is not None:
+            hbody.append("  CPU   %s%s" % (p.paint("%.0f°C" % hw["cpu_temp"],
+                        p.red if hw["cpu_temp"] > 90 else p.green),
+                        ("   load %.2f" % hw["load"]) if hw.get("load") is not None else ""))
+        if hw.get("ram_used") and hw.get("ram_total"):
+            frac = hw["ram_used"] / hw["ram_total"]
+            hbody.append("  RAM   %s %s / %s" % (bar(frac, 18, p, p.cyan),
+                                                 gib(hw["ram_used"]).strip(), gib(hw["ram_total"]).strip()))
+        L += self.panel("Hardware", hbody, w, p.yellow)
+        L.append("")
+
+        # --- hints + events
+        hints = self.hints(snap, rates)
+        if hints:
+            hb = []
+            for kind, msg in hints:
+                hb.append("  " + p.paint(("! " if kind == "warn" else "· ") + msg,
+                                         p.byellow if kind == "warn" else p.grey))
+            L += self.panel("Hints", hb, w, p.byellow)
+            L.append("")
+        if self.events:
+            eb = ["  %s  %-9s %s" % (t, k, m) for t, k, m in list(self.events)[:5]]
+            L += self.panel("Events", eb, w, p.magenta)
+            L.append("")
+
+        if self.args.once:
+            L.append(p.paint("  one-shot snapshot (--once)  ·  %s"
+                             % ("colour on" if p.on else "colour off"), p.grey))
+        else:
+            L.append(p.paint("  Ctrl+C to quit  ·  refresh %gs  ·  %s" % (
+                self.args.interval, "colour on" if p.on else "colour off"), p.grey))
+        return "\n".join(L)
+
+    # --- loop -------------------------------------------------------------------------
+    def run(self):
+        if self.args.raw:
+            act = self.srv.active_model()
+            if not act:
+                print("no model known to the server", file=sys.stderr)
+                return 2
+            sys.stdout.write(self.srv.metrics(act["id"]))
+            return 0
+
+        if self.args.once:
+            snap = self.poll()
+            rates = self.rates(snap)
+            self.push_history(snap, rates)
+            if self.args.json:
+                out = {k: v for k, v in snap.items() if k not in ("series",)}
+                out["rates"] = rates
+                out["spec"] = self.spec_breakdown(snap)
+                print(json.dumps(out, default=str, indent=2))
+            else:
+                print(self.render(snap, rates))
+            return 0 if not snap.get("error") else 1
+
+        if not sys.stdout.isatty() and not self.args.force:
+            print("not a terminal - use --once (one snapshot) or --force to stream anyway",
+                  file=sys.stderr)
+            return 2
+
+        p = self.pal
+        sys.stdout.write("\033[?25l")  # hide cursor
+        try:
+            snap = self.poll()
+            self.rates(snap)
+            self.push_history(snap, {})
+            drawn = 0
+            while True:
+                t0 = time.monotonic()
+                snap = self.poll()
+                rates = self.rates(snap)
+                self.push_history(snap, rates)
+                frame = self.render(snap, rates)
+                # clear + home, single write: no flicker
+                sys.stdout.write("\033[H\033[2J" + frame + "\n")
+                sys.stdout.flush()
+                drawn += 1
+                if self.args.frames and drawn >= self.args.frames:
+                    break
+                time.sleep(max(0.2, self.args.interval - (time.monotonic() - t0)))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys.stdout.write("\033[?25h\033[0m\n")
+            sys.stdout.flush()
+        return 0
+
+
+def _vlen(s):
+    """Visible length: strip ANSI escapes so padding lines up."""
+    return len(re.sub(r"\033\[[0-9;]*m", "", s))
+
+
+def _vtrunc(s, width):
+    """Truncate to a visible width, keeping ANSI escapes intact."""
+    out, vis, i = [], 0, 0
+    while i < len(s):
+        if s[i] == "\033":
+            m = re.match(r"\033\[[0-9;]*m", s[i:])
+            if m:
+                out.append(m.group(0))
+                i += m.end()
+                continue
+        if vis >= width:
+            break
+        out.append(s[i])
+        vis += 1
+        i += 1
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------------------
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="llamacpp-top",
+        description="A top-style TUI for llama.cpp servers (single-model and router mode).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  llamacpp-top                              live dashboard on 127.0.0.1:8080
+  llamacpp-top --host 10.0.0.5 -i 1         another host, 1 s refresh
+  llamacpp-top --once --json                machine-readable snapshot
+  llamacpp-top --raw                        raw Prometheus metrics
+
+notes:
+  * router mode (llama-server --models-preset ...) needs ?model=<id> on /metrics and
+    /slots; this tool always supplies it, which is why most monitors show 400s here.
+  * the server must be started with --metrics.
+  * GPU power is read from the driver's averaged sensor, which lags ~10-30 s after a
+    load stops; a one-shot reading taken immediately after work will read high.
+""")
+    p.add_argument("--host", default=os.environ.get("LLAMACPP_TOP_HOST", "127.0.0.1"),
+                   help="server host (default 127.0.0.1)")
+    p.add_argument("--port", type=int, default=int(os.environ.get("LLAMACPP_TOP_PORT", "8080")),
+                   help="server port (default 8080)")
+    p.add_argument("--key", default=os.environ.get("LLAMACPP_TOP_KEY"),
+                   help="API key (default: none; env LLAMACPP_TOP_KEY)")
+    p.add_argument("--key-file", default=os.environ.get("LLAMACPP_TOP_KEY_FILE"),
+                   help="file containing the API key (first whitespace-separated token)")
+    p.add_argument("-i", "--interval", type=float, default=2.0, help="refresh seconds (default 2)")
+    p.add_argument("-n", "--history", type=int, default=60, help="sparkline history points (default 60)")
+    p.add_argument("-W", "--width", type=int, default=None, help="force output width")
+    p.add_argument("--timeout", type=float, default=5.0, help="HTTP timeout seconds (default 5)")
+    p.add_argument("--once", action="store_true", help="print one snapshot and exit")
+    p.add_argument("--json", action="store_true", help="with --once, emit JSON")
+    p.add_argument("--raw", action="store_true", help="dump raw Prometheus metrics and exit")
+    p.add_argument("--force", action="store_true", help="stream even when stdout is not a TTY")
+    p.add_argument("--frames", type=int, default=0,
+                   help="render N frames then exit (for tests/screenshots; 0 = run until Ctrl+C)")
+    p.add_argument("--no-color", dest="color", action="store_false", default=None,
+                   help="disable colour")
+    p.add_argument("--color", dest="color", action="store_true", help="force colour")
+    p.add_argument("--version", action="version", version="llamacpp-top " + __version__)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.color is None:
+        args.color = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+    app = App(args)
+    try:
+        return app.run()
+    except ServerError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
