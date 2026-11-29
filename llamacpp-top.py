@@ -396,7 +396,7 @@ class App:
         self.last_loaded = None
         self.start = time.monotonic()
         self.svc_start = self._svc_start()
-        self.frozen = {}          # last good values, so one failed poll does not blank the screen
+        self.last_good = None     # last successful snapshot: a failed poll must not blank the screen
 
     @staticmethod
     def _svc_start():
@@ -456,6 +456,7 @@ class App:
 
         out["hw"] = self.hw.sample()
         out["uptime"] = time.monotonic() - self.start
+        self.last_good = out
         return out
 
     def rates(self, snap):
@@ -580,8 +581,13 @@ class App:
         L = []
 
         # --- header
-        if snap.get("error"):
-            L.append(p.paint("  " + snap["error"], p.bred))
+        stale = snap.get("error")
+        if stale and self.last_good:
+            # A transient timeout must not wipe the screen: keep showing the last good
+            # values and flag them as stale.
+            snap = self.last_good
+        elif stale:
+            L.append(p.paint("  " + stale, p.bred))
             L.append(p.paint("  check: systemctl status llama-server   "
                              "and that --metrics is enabled", p.grey))
             return "\n".join(L)
@@ -597,6 +603,8 @@ class App:
                                                    dur(up), time.strftime("%H:%M:%S"))
         L.append(p.paint(head, p.bold) + " " * max(1, w - len(head) - len(right)) + p.paint(right, p.grey))
         L.append(p.paint("─" * w, p.grey))
+        if stale:
+            L.append(p.paint("  ! %s   (showing last good values)" % stale, p.bred))
 
         # --- model line
         if act:

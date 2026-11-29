@@ -142,3 +142,6 @@ When stdout is not a terminal the live view refuses to run — use `--once` (or
 ## Licence
 
 MIT — see [LICENSE](LICENSE).
+
+`llamacpp-top` is an unofficial community tool. It is not affiliated with, endorsed by,
+or part of the [llama.cpp](https://github.com/ggml-org/llama.cpp) project.
