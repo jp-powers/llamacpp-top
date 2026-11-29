@@ -7,20 +7,40 @@ on:
 
 jobs:
   test:
+    name: test (${{ matrix.os }}, ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, python: "3.8" }
           - { os: ubuntu-latest, python: "3.11" }
           - { os: ubuntu-latest, python: "3.13" }
           - { os: macos-latest,  python: "3.12" }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
+      - name: Compile
+        run: python -m py_compile llamacpp_top.py
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: CLI smoke test
+        run: |
+          python llamacpp_top.py --version
+          python llamacpp_top.py --help > /dev/null
+
+  oldest-supported:
+    # The declared floor is Python 3.8. GitHub's hosted runners no longer carry it (3.8
+    # is end-of-life), so the floor is verified in the upstream container instead -
+    # otherwise "requires-python >= 3.8" would be an untested claim.
+    name: test (python 3.8 - the declared floor)
+    runs-on: ubuntu-latest
+    container: python:3.8-slim
+    steps:
+      - name: git (absent from the slim image, and checkout needs it)
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git
+      - uses: actions/checkout@v7
       - name: Compile
         run: python -m py_compile llamacpp_top.py
       - name: Unit tests

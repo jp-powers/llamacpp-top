@@ -186,7 +186,10 @@ when it is wrong:
 python -m unittest discover -s tests -v      # 39 tests
 ```
 
-CI runs them on Linux (Python 3.8, 3.11, 3.13) and macOS (3.12).
+CI runs them on Linux (3.11, 3.13) and macOS (3.12) — and on **3.8**, the declared
+floor, inside the upstream container, because GitHub's hosted runners no longer carry
+a Python that old. Without that job the `requires-python` floor would be an untested
+claim.
 
 ## Contributing
 
