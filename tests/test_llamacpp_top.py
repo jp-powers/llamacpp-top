@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Tests for llamacpp-top.
+
+Standard library only, and none of them need a running llama-server: the pure helpers
+carry the logic worth protecting, because the derived rates and the log-age maths both
+fail *silently* when they are wrong. The CLI tests drive the real program against a dead
+port, which is enough to check that failure paths stay actionable.
+"""
+
+import importlib.util
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+MODULE = ROOT / "llamacpp_top.py"
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("llamacpp_top", MODULE)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+lt = load()
+
+
+def make_app(*extra):
+    return lt.App(lt.build_parser().parse_args(["--port", "9999"] + list(extra)))
+
+
+class TestFormatting(unittest.TestCase):
+    def test_human_groups_thousands(self):
+        self.assertEqual(lt.human(183517), "183,517")
+        self.assertEqual(lt.human(0), "0")
+
+    def test_human_never_raises(self):
+        self.assertEqual(lt.human(None), "None")
+
+    def test_gib(self):
+        self.assertIn("1.0 GiB", lt.gib(1073741824))
+
+    def test_gib_degrades_instead_of_raising(self):
+        self.assertIn("GiB", lt.gib(None))
+
+    def test_dur(self):
+        self.assertEqual(lt.dur(0), "0m")
+        self.assertEqual(lt.dur(3700), "1h 1m")
+        self.assertEqual(lt.dur(90000), "1d 1h 0m")
+
+    def test_dur_rejects_nonsense(self):
+        self.assertEqual(lt.dur("nonsense"), "?")
+
+    def test_bar_is_always_exactly_the_requested_width(self):
+        for frac in (None, -1, 0, 0.5, 1, 2):
+            self.assertEqual(len(lt.bar(frac, 18)), 18)
+
+    def test_bar_emits_no_escapes_when_colour_is_off(self):
+        pal = lt.Palette(False)
+        self.assertNotIn("\033", lt.bar(0.5, 10, pal, pal.red))
+
+    def test_spark(self):
+        self.assertEqual(lt.spark([]), "")
+        self.assertEqual(lt.spark([1, 1, 1]), "\u2581\u2581\u2581")   # flat: no divide by zero
+        self.assertEqual(len(lt.spark([1, 2, 3, 4, 5], width=3)), 3)
+
+
+class TestLogAge(unittest.TestCase):
+    """The maths that stops a stale error from looking live."""
+
+    def test_real_lines_from_a_live_server(self):
+        # stamps and uptimes taken from the journal of a running server
+        self.assertEqual(lt.log_age("31.17.256.878 W srv operator(): unauthorized", 32 * 60), 43)
+        self.assertEqual(lt.log_age("24.39.658.408 I slot release: id 0", 34 * 60), 561)
+        self.assertEqual(lt.fmt_age(561), "9m")
+
+    def test_child_pid_prefix_is_handled(self):
+        self.assertEqual(lt.log_age("[45589] 24.37.386.364 I slot print_timing", 34 * 60),
+                         lt.log_age("24.37.386.364 I slot print_timing", 34 * 60))
+
+    def test_no_stamp_is_unknown_not_zero(self):
+        self.assertIsNone(lt.log_age("no timestamp here", 100))
+
+    def test_unknown_uptime_is_unknown(self):
+        self.assertIsNone(lt.log_age("31.17.256.878 I x", None))
+
+    def test_never_negative(self):
+        self.assertEqual(lt.log_age("60.00.000.000 I x", 10), 0)
+
+    def test_fmt_age_units(self):
+        self.assertEqual(lt.fmt_age(5), "5s")
+        self.assertEqual(lt.fmt_age(59), "59s")
+        self.assertEqual(lt.fmt_age(60), "1m")
+        self.assertEqual(lt.fmt_age(3599), "59m")
+        self.assertEqual(lt.fmt_age(3600), "1h")
+
+
+class TestModelWeights(unittest.TestCase):
+    def test_single_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "m.gguf")
+            with open(p, "wb") as f:
+                f.write(b"x" * 1234)
+            self.assertEqual(lt.model_weights_bytes(p), 1234)
+
+    def test_shards_are_summed(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(1, 4):
+                with open(os.path.join(d, "m-%05d-of-%05d.gguf" % (i, 3)), "wb") as f:
+                    f.write(b"x" * 100)
+            self.assertEqual(lt.model_weights_bytes(os.path.join(d, "m-00001-of-00003.gguf")), 300)
+
+    def test_missing_is_none_not_an_exception(self):
+        self.assertIsNone(lt.model_weights_bytes(None))
+        self.assertIsNone(lt.model_weights_bytes("/nonexistent/x.gguf"))
+        self.assertIsNone(lt.model_weights_bytes("/nonexistent/m-00001-of-00003.gguf"))
+
+
+class TestSlotShape(unittest.TestCase):
+    """next_token is an ARRAY in llama.cpp; guessing wrong silently kills every rate."""
+
+    def test_list(self):
+        self.assertEqual(lt.slot_next_token({"next_token": [{"n_decoded": 7}]}), {"n_decoded": 7})
+
+    def test_dict(self):
+        self.assertEqual(lt.slot_next_token({"next_token": {"n_decoded": 7}}), {"n_decoded": 7})
+
+    def test_null_missing_and_empty(self):
+        self.assertEqual(lt.slot_next_token({"next_token": None}), {})
+        self.assertEqual(lt.slot_next_token({"next_token": []}), {})
+        self.assertEqual(lt.slot_next_token({}), {})
+
+
+class TestPrometheus(unittest.TestCase):
+    SAMPLE = (
+        "# HELP llamacpp:requests_processing current\n"
+        "# TYPE llamacpp:requests_processing gauge\n"
+        "llamacpp:requests_processing 3\n"
+        "llamacpp:tokens_predicted_total 42\n"
+        'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 100\n'
+        'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="1"} 50\n'
+    )
+
+    def test_scalars(self):
+        scalars, _ = lt.parse_prometheus(self.SAMPLE)
+        self.assertEqual(scalars["requests_processing"], 3.0)
+        self.assertEqual(scalars["tokens_predicted_total"], 42.0)
+
+    def test_labelled_series(self):
+        _, series = lt.parse_prometheus(self.SAMPLE)
+        key = ("spec_decode_num_accepted_tokens_per_pos_total", frozenset({("position", "0")}))
+        self.assertEqual(series[key], 100.0)
+
+    def test_empty_input(self):
+        self.assertEqual(lt.parse_prometheus(""), ({}, {}))
+
+
+class TestKeyDiscovery(unittest.TestCase):
+    def test_explicit_key_wins(self):
+        self.assertEqual(lt.discover_key("abc", None), ("abc", "--key"))
+
+    def test_key_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "key")
+            with open(p, "w") as f:
+                f.write("secret123\n")
+            self.assertEqual(lt.discover_key(None, p), ("secret123", p))
+
+    def test_only_the_first_token_of_the_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "key")
+            with open(p, "w") as f:
+                f.write("secret123\n# trailing comment\n")
+            self.assertEqual(lt.discover_key(None, p)[0], "secret123")
+
+    def test_a_box_with_no_key_is_not_an_error(self):
+        saved = lt.KEY_CANDIDATES
+        try:
+            setattr(lt, "KEY_CANDIDATES", ["/nonexistent/definitely-not-here"])
+            self.assertEqual(lt.discover_key(None, None), (None, None))
+        finally:
+            setattr(lt, "KEY_CANDIDATES", saved)
+
+
+class TestErrorClassification(unittest.TestCase):
+    """A 401 is an authentication problem and must never be called 'unreachable'."""
+
+    def setUp(self):
+        self.app = make_app()
+
+    def test_401_says_authentication_and_how_to_fix_it(self):
+        msg, hint = self.app._explain(lt.ServerError("HTTP 401 from /v1/models", code=401))
+        self.assertIn("authentication failed", msg)
+        self.assertNotIn("unreachable", msg)
+        self.assertIn("--key-file", hint)
+
+    def test_403_is_also_authentication(self):
+        self.assertIn("authentication", self.app._explain(lt.ServerError("x", code=403))[0])
+
+    def test_404_is_not_authentication(self):
+        self.assertIn("404", self.app._explain(lt.ServerError("HTTP 404", code=404))[0])
+
+    def test_timeout_is_reported_as_a_timeout(self):
+        self.assertIn("timed out", self.app._explain(lt.ServerError("URLError: timed out"))[0])
+
+    def test_refused_connection_is_the_unreachable_case(self):
+        msg, hint = self.app._explain(lt.ServerError("URLError: [Errno 111] Connection refused"))
+        self.assertIn("cannot reach", msg)
+        self.assertIn("systemctl", hint)
+
+    def test_status_code_survives_the_wrap(self):
+        self.assertEqual(lt.ServerError("x", code=401).code, 401)
+        self.assertIsNone(lt.ServerError("x").code)
+
+
+class TestCli(unittest.TestCase):
+    def test_defaults(self):
+        a = lt.build_parser().parse_args([])
+        self.assertEqual(a.port, 8080)
+        self.assertEqual(a.unit, "llama-server")
+        self.assertEqual(a.log_lines, 6)
+        self.assertEqual(a.frames, 0)
+        self.assertFalse(a.once)
+        self.assertFalse(a.no_log)
+
+    def test_version_and_help_exit_zero(self):
+        for flag in ("--version", "--help"):
+            with self.assertRaises(SystemExit) as cm:
+                lt.build_parser().parse_args([flag])
+            self.assertEqual(cm.exception.code, 0)
+
+
+class TestCliSmoke(unittest.TestCase):
+    """Drive the real program. Port 9 is the discard port: nothing listens there."""
+
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(MODULE)] + list(args),
+                              capture_output=True, text=True, timeout=60)
+
+    def test_help(self):
+        r = self.run_cli("--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("--once", r.stdout)
+
+    def test_refuses_to_stream_into_a_pipe(self):
+        r = self.run_cli()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--once", r.stdout + r.stderr)
+
+    def test_dead_port_gives_an_actionable_message(self):
+        r = self.run_cli("--once", "--port", "9", "--width", "80", "--no-color", "--no-log")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot reach", r.stdout)
+        self.assertIn("systemctl", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

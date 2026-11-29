@@ -18,7 +18,7 @@ the primary case. It also shows speculative-decoding acceptance PER DRAFT POSITI
 Licence: MIT.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 import argparse
 import glob

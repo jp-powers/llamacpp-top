@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llamacpp-top"
+version = "0.2.0"
+description = "A top-style TUI for llama.cpp servers, router mode included"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "Lawrence Systems" }]
+keywords = ["llama.cpp", "llama-server", "gguf", "tui", "dashboard", "monitoring", "local-llm"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Monitoring",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/lawrencesystems/llamacpp-top"
+Issues = "https://github.com/lawrencesystems/llamacpp-top/issues"
+Changelog = "https://github.com/lawrencesystems/llamacpp-top/blob/main/CHANGELOG.md"
+
+[project.scripts]
+llamacpp-top = "llamacpp_top:main"
+
+[tool.setuptools]
+py-modules = ["llamacpp_top"]

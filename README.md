@@ -5,52 +5,14 @@ A `top`-style terminal dashboard for **llama.cpp** servers — single-model and
 it reads the server's own HTTP API plus the host's `sysfs`/`hwmon` and draws in your
 terminal.
 
-```
-llamacpp-top 0.1.0                                      llama.cpp b12633  ·  service up 22m  ·  15:05:09
-────────────────────────────────────────────────────────────────────────────────────────────────────────
-  model   qwen3.6-35b-a3b-q8  [loaded]  arch in TEXT IMAGE VIDEO  ctx 262,144  VISION SPEC:mtp
-  other   gpt-oss-120b-mxfp4 (unloaded)  gpt-oss-20b-q4 (unloaded)  inkling-2-mini-ud-q4 (unloaded)
+[![ci](https://github.com/lawrencesystems/llamacpp-top/actions/workflows/ci.yml/badge.svg)](https://github.com/lawrencesystems/llamacpp-top/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue.svg)](pyproject.toml)
 
-┌─ Slots ──────────────────────────────────────────────────────────────────────────────────────────────┐
-│  slot 0  BUSY prefill ░░░░░░░░░░░░░░      879/262,144                                                │
-│  slot 1  BUSY prefill ░░░░░░░░░░░░░░      879/262,144                                                │
-│  slot 2  idle         ░░░░░░░░░░░░░░    1,243/262,144                                                │
-│  slot 3  BUSY prefill ░░░░░░░░░░░░░░      891/262,144                                                │
-│  slot 0 sampling: temp 0.00  top_p 0.95  top_k 20  min_p 0.00  repeat 1.00  max 1500  spec on        │
-│  3 running, 0 queued                                                                                 │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
+![llamacpp-top showing four busy slots, speculative-decoding acceptance by draft position, hardware telemetry and the server log](docs/screenshot.png)
 
-┌─ Throughput ─────────────────────────────────────────────────────────────────────────────────────────┐
-│  prompt           1,515 tok  @     173 tok/s avg                                                     │
-│  cache                0 tok    0.0% of prompt tokens served from cache                               │
-│  generated       29,165 tok  @    26.9 tok/s avg                                                     │
-│  longest          1,243 tok                                                                          │
-│  right now 61.0 tok/s      ▃▁▄█▄▂▁▂▄▁▃▄▄ live, from slot decode counters                             │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
+*Real output, captured under a four-stream load — not a mock-up.*
 
-┌─ Speculative decoding ───────────────────────────────────────────────────────────────────────────────┐
-│  accepted   71.2%  17,103/24,036 draft tokens  (12,024 steps)                                        │
-│  rate      1.42 accepted tokens per draft round  (a draft of 2 can yield at most 3)                  │
-│  KV cache  K f16 / V f16   (full precision)                                                          │
-│  by draft position: pos0  82.6%   pos1  59.6%                                                        │
-│  the last position is 23 points below the first - that gap is what a deeper draft has to earn back   │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
-
-┌─ Hardware ───────────────────────────────────────────────────────────────────────────────────────────┐
-│  GPU   Radeon 8060S Graphics (RADV STRIX_HALO)                                                       │
-│  load  █████████████████░  95%                                                                       │
-│  GTT   █████████░░░░░░░░░ 62.5 GiB / 120.0 GiB                                                       │
-│  split 36.4 GiB weights  ·  26.0 GiB KV + buffers  ·  57.5 GiB free                                  │
-│  pwr   81.0 W  ·  51°C  ·  2900 MHz  ·  mem 937 MHz                                                  │
-│  CPU   50°C   load 0.62                                                                              │
-│  RAM   ██████████░░░░░░░░ 69.8 GiB / 124.9 GiB                                                       │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
-
-┌─ Log (llama-server, last 6) ─────────────────────────────────────────────────────────────────────────┐
-│  [45589] 21.07.933.486 I slot print_timing: id  0 | task 3949 | n_gen =    272, tg =  19.61 t/s, tg_3│
-│  [45589] 21.10.963.423 I slot print_timing: id  0 | task 3949 | n_gen =    332, tg =  19.64 t/s, tg_3│
-└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
-```
 
 ## Features
 
@@ -90,27 +52,41 @@ position 1 only **60.2%** — which is why draft depth 2 is marginal for prose.
 **It does not invent readings.** If a sensor is missing it says so. If GPU telemetry is
 absent (non-AMD, no driver counters) it degrades rather than printing zeros.
 
+## Requirements
+
+- **Python 3.8+** — no dependencies at all, nothing to build, no virtualenv
+- A `llama-server` started with **`--metrics`** (see [Troubleshooting](#troubleshooting))
+- Linux or macOS for the hardware panels; the server panels work anywhere
+
 ## Install
 
-No dependencies, no build, no virtualenv:
+The whole tool is one file. Download it and run it:
 
 ```sh
-curl -O https://raw.githubusercontent.com/lawrencesystems/llamacpp-top/main/llamacpp-top.py
-chmod +x llamacpp-top.py
-./llamacpp-top.py
+curl -fsSL https://raw.githubusercontent.com/lawrencesystems/llamacpp-top/main/llamacpp_top.py -o llamacpp-top
+chmod +x llamacpp-top
+./llamacpp-top
 ```
 
-If your server needs an API key and it sits in a conventional place, it is found
-automatically — no flag, and usually no `sudo`.
+Or install it properly, so it is on your `PATH` and easy to update:
 
-Or clone and symlink it onto your PATH:
+```sh
+pipx install git+https://github.com/lawrencesystems/llamacpp-top
+```
+
+Or clone it and install by hand:
 
 ```sh
 git clone https://github.com/lawrencesystems/llamacpp-top.git
-sudo install -m 755 llamacpp-top/llamacpp-top.py /usr/local/bin/llamacpp-top
+sudo install -m 755 llamacpp-top/llamacpp_top.py /usr/local/bin/llamacpp-top
 ```
 
-Requires Python 3.8+ and a llama-server started with **`--metrics`**.
+Then just run it — on a server with an API key in a conventional place, it finds the key
+by itself (no flag, and usually no `sudo`):
+
+```sh
+llamacpp-top
+```
 
 ### The API key
 
@@ -189,6 +165,34 @@ When stdout is not a terminal the live view refuses to run — use `--once` (or
   SSM layers mixed with full attention) most layers have a *fixed-size* state that does
   not grow with context, so a large context costs far less memory than the layer count
   suggests.
+
+## Troubleshooting
+
+| what you see | what it means |
+|---|---|
+| `authentication failed (HTTP 401)` | The server needs an API key and none was found. Pass `--key-file`, or see [The API key](#the-api-key). |
+| `HTTP 404` on `/metrics` | The server was started without `--metrics`. Add it and restart. |
+| `400 model name is missing from the request` | A router-mode server that this tool failed to supply `?model=` to — please open an issue. |
+| `cannot reach llama-server` | Wrong host/port, or the server is not running. |
+| Panels are empty but the header works | `--metrics` again; the counters come from that endpoint. |
+| Power looks high right after a burst | The GPU power sensor is averaged and lags ~10-30 s. Let it settle. |
+
+## Tests
+
+No server and no network needed — the pure helpers carry the logic that fails silently
+when it is wrong:
+
+```sh
+python -m unittest discover -s tests -v      # 39 tests
+```
+
+CI runs them on Linux (Python 3.8, 3.11, 3.13) and macOS (3.12).
+
+## Contributing
+
+Issues and pull requests are welcome. Please run the tests before opening a PR, and
+describe the llama.cpp build (`llama-server --version`) you tested against — the server
+API has moved a lot, and a bug is often a version difference.
 
 ## Prior art and credits
 
