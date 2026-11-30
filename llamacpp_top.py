@@ -18,7 +18,7 @@ the primary case. It also shows speculative-decoding acceptance PER DRAFT POSITI
 Licence: MIT.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 import argparse
 import glob
@@ -221,12 +221,20 @@ class Server:
         return [m["id"] for m in self.models() if (m.get("status") or {}).get("value") == "loaded"]
 
     def active_model(self):
-        """The model to report on: the loaded one, else the first known."""
+        """The model to report on: the loaded one, or None.
+
+        NEVER fall back to ms[0]. In router mode /metrics?model=<id> and
+        /slots?model=<id> make llama-server LOAD that model, so naming an idle
+        model orders a load that evicts whatever is resident (a router typically
+        runs --models-max 1). The first entry is alphabetical, not preferred, so
+        that fallback made this tool evict production and load an unrelated model
+        every time it caught the server mid-swap. Report "nothing loaded" instead.
+        """
         ms = self.models()
         for m in ms:
             if (m.get("status") or {}).get("value") == "loaded":
                 return m
-        return ms[0] if ms else None
+        return None
 
 
 # --------------------------------------------------------------------------------------
@@ -529,7 +537,9 @@ class App:
         loaded = [m for m in ms if (m.get("status") or {}).get("value") == "loaded"]
         out["models"] = ms
         out["loaded"] = loaded
-        out["active"] = loaded[0] if loaded else (ms[0] if ms else None)
+        # Never fall back to ms[0]: in router mode naming a model forces a LOAD, so
+        # an idle model here would evict the resident one (see active_model()).
+        out["active"] = loaded[0] if loaded else None
 
         # load/unload events
         cur = {m["id"] for m in loaded}

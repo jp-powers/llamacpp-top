@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1
+
+### Fixed
+- **A monitor must never order a load.** In router mode `/metrics?model=<id>` and
+  `/slots?model=<id>` make llama-server **load** that model, so naming one that is not
+  already resident evicts whatever is. When nothing was loaded, `active_model()` and the
+  poll fell back to the **first entry of `/v1/models`** — which is alphabetical, not
+  preferred — so the dashboard ordered a load of an unrelated model every time it caught
+  the server mid-swap. On a router running `--models-max 1` that means it silently evicted
+  the production model, repeatedly, for as long as it was left running. Both now report
+  "nothing loaded" and name nothing.
+- Regression tests cover it (`TestNeverOrdersALoad`), including a guard that the fallback
+  cannot return in either of its former shapes.
+
 ## 0.2.0
 
 Borrowed the best ideas from the monitors that already existed (see the Prior art table

@@ -259,5 +259,73 @@ class TestCliSmoke(unittest.TestCase):
         self.assertIn("systemctl", r.stdout)
 
 
+class TestNeverOrdersALoad(unittest.TestCase):
+    """A read-only monitor must never name a model that is not already loaded.
+
+    In router mode /metrics?model=<id> and /slots?model=<id> make llama-server LOAD
+    that model, so naming an idle one evicts whatever is resident (routers commonly
+    run --models-max 1). Falling back to the first entry of /v1/models did exactly
+    that: the list is alphabetical, so the monitor ordered a load of an unrelated
+    model every time it caught the server mid-swap. These tests keep it from coming
+    back.
+    """
+
+    def _server(self, models):
+        """A Server with a supplied model list and no HTTP involved."""
+        srv = lt.Server("127.0.0.1", 9, None)
+        srv.models = lambda: models
+        return srv
+
+    @staticmethod
+    def _m(mid, status):
+        return {"id": mid, "status": {"value": status}}
+
+    def test_active_model_is_none_when_nothing_is_loaded(self):
+        srv = self._server([self._m("gpt-oss-120b-mxfp4", "unloaded"),
+                            self._m("qwen3.6-35b-a3b-q8", "unloaded")])
+        self.assertIsNone(srv.active_model())
+
+    def test_active_model_is_none_for_an_empty_list(self):
+        self.assertIsNone(self._server([]).active_model())
+
+    def test_active_model_returns_the_loaded_one(self):
+        srv = self._server([self._m("gpt-oss-120b-mxfp4", "unloaded"),
+                            self._m("qwen3.6-35b-a3b-q8", "loaded")])
+        self.assertEqual(srv.active_model()["id"], "qwen3.6-35b-a3b-q8")
+
+    def test_poll_names_no_model_when_nothing_is_loaded(self):
+        """The load-order itself: poll() must not pass an id to metrics/slots."""
+        app = make_app("--no-log")
+        named = []
+
+        class Fake:
+            def models(self):
+                return [TestNeverOrdersALoad._m("gpt-oss-120b-mxfp4", "unloaded")]
+
+            def metrics(self, model=None, raw=False):
+                named.append(model)
+                return ""
+
+            def slots(self, model=None):
+                named.append(model)
+                return []
+
+        app.srv = Fake()
+        out = app.poll()
+        self.assertIsNone(out["active"])
+        self.assertEqual([m for m in named if m], [],
+                         "poll() must never name a model that is not already loaded")
+
+    def test_the_fallback_is_gone_from_the_source(self):
+        """Static guard, so the fallback cannot return in another form.
+
+        The comments explaining the fix deliberately name ms[0], so this checks the
+        code shapes rather than the bare token.
+        """
+        src = MODULE.read_text()
+        self.assertNotIn("return ms[0] if ms else None", src)
+        self.assertNotIn("(ms[0] if ms else None)", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
