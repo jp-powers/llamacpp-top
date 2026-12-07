@@ -18,7 +18,7 @@ the primary case. It also shows speculative-decoding acceptance PER DRAFT POSITI
 Licence: MIT.
 """
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 import argparse
 import glob
@@ -754,9 +754,17 @@ class App:
         lines.append(bot)
         return lines
 
-    def render(self, snap, rates):
+    def render_lines(self, snap, rates):
+        """The frame as a list of lines.
+
+        A list rather than a string because the live loop has to know how many
+        lines it is about to draw: it clips the frame to the terminal height and
+        scrolls within it (see viewport), and it cannot do that from a joined
+        string without splitting it up again.
+        """
         p = self.pal
-        w = max(72, min(self.args.width or shutil.get_terminal_size((100, 30)).columns, 160))
+        cols = shutil.get_terminal_size((100, 30)).columns
+        w = frame_width(cols, self.args.width)
         L = []
 
         # --- header
@@ -768,7 +776,7 @@ class App:
         elif stale:
             L.append(p.paint("  " + stale, p.bred))
             L.append(p.paint("  " + (snap.get("hint") or "check: systemctl status llama-server"), p.grey))
-            return "\n".join(L)
+            return L
 
         act = snap.get("active")
         loaded = snap.get("loaded") or []
@@ -1002,20 +1010,50 @@ class App:
             L.append(p.paint("  one-shot snapshot (--once)  ·  %s"
                              % ("colour on" if p.on else "colour off"), p.grey))
         else:
-            L.append(p.paint("  p pause  ·  r reset history  ·  q quit  ·  refresh %gs  ·  %s%s" % (
+            L.append(p.paint("  j/k scroll  ·  space/b page  ·  g/G top/bottom  ·  p pause  ·  "
+                             "r reset  ·  q quit  ·  refresh %gs  ·  %s%s" % (
                 self.args.interval, "colour on" if p.on else "colour off",
                 ("  ·  key from %s" % self.key_source) if self.key_source else ""), p.grey))
-        return "\n".join(L)
+        return L
+
+    def render(self, snap, rates):
+        """The whole frame as one string.
+
+        --once and the CLI helpers use this. The live loop uses render_lines()
+        instead, because it has to clip the frame to the terminal height and
+        scroll within it, and that needs the individual lines."""
+        return "\n".join(self.render_lines(snap, rates))
 
     @staticmethod
-    def _readkey():
+    def _readkey(timeout=0.0):
         if not select or not sys.stdin.isatty():
             return None
         try:
-            dr, _, _ = select.select([sys.stdin], [], [], 0)
+            dr, _, _ = select.select([sys.stdin], [], [], timeout)
             return sys.stdin.read(1) if dr else None
         except Exception:
             return None
+
+    def _readkey_seq(self):
+        """One keypress as a string, arrow and page keys included.
+
+        Arrow and page keys arrive as escape sequences ("\\033[A" is up), and
+        _readkey() reads a single byte -- so a bare read sees a lone ESC and then
+        "[" and "A" as two phantom presses. The follow-on bytes are read with a
+        short timeout: ample on a local terminal, and it does not stall the
+        refresh loop when the key really was Escape."""
+        k = self._readkey()
+        if k != "\033":
+            return k
+        seq = ""
+        for _ in range(3):
+            c = self._readkey(0.02)
+            if c is None:
+                break
+            seq += c
+            if c.isalpha() or c == "~":
+                break
+        return "\033" + seq
 
     # --- loop -------------------------------------------------------------------------
     def run(self):
@@ -1058,24 +1096,42 @@ class App:
             rates = self.rates(snap)
             self.push_history(snap, {})
             drawn = 0
+            self.scroll = 0            # rows scrolled off the top; 0 = htop-style top-anchored
             while True:
                 t0 = time.monotonic()
                 if not self.paused:
                     snap = self.poll()
                     rates = self.rates(snap)
                     self.push_history(snap, rates)
-                frame = self.render(snap, rates)
+                lines = self.render_lines(snap, rates)
                 if self.paused:
-                    frame += "\n" + p.paint("  PAUSED", p.byellow)
-                # clear + home, single write: no flicker
-                sys.stdout.write("\033[H\033[2J" + frame + "\n")
+                    lines.append(p.paint("  PAUSED", p.byellow))
+                # Clip to the terminal and scroll within it. The dashboard is
+                # routinely taller than a small terminal, and simply writing it out
+                # scrolls the screen, which leaves you staring at the BOTTOM of the
+                # frame with no way up. Anchor at the top instead, and spend one row
+                # on a position indicator when there is more to see.
+                rows = max(2, shutil.get_terminal_size((100, 30)).lines)
+                clipped = len(lines) > rows
+                height = (rows - 1) if clipped else len(lines)
+                visible, self.scroll, above, below = viewport(lines, height, self.scroll)
+                if clipped:
+                    pos = ("  ·  %d above" % above) if above else ""
+                    more = ("  ·  %d below - j/space to scroll" % below) if below else ""
+                    visible.append(p.paint("  lines %d-%d of %d%s%s"
+                                           % (self.scroll + 1, self.scroll + len(visible),
+                                              len(lines), pos, more), p.grey))
+                # clear + home, single write: no flicker. Deliberately no trailing
+                # newline: when the frame fills the screen exactly, that newline
+                # scrolls by one row and every later row lands in the wrong place.
+                sys.stdout.write("\033[H\033[2J" + "\n".join(visible))
                 sys.stdout.flush()
                 drawn += 1
                 if self.args.frames and drawn >= self.args.frames:
                     break
                 deadline = t0 + self.args.interval
-                while True:                      # keys: p pause  r reset  q quit
-                    k = self._readkey()
+                while True:            # scroll · p pause · r reset · q quit
+                    k = self._readkey_seq()
                     if k in ("q", "Q"):
                         raise KeyboardInterrupt
                     if k in ("p", "P"):
@@ -1084,9 +1140,16 @@ class App:
                         for dq in self.hist.values():
                             dq.clear()
                         self.events.clear()
+                    move = scroll_delta(k, max(1, rows - 2))
+                    if move == "top":
+                        self.scroll = 0
+                    elif move == "bottom":
+                        self.scroll = len(lines)
+                    elif move:
+                        self.scroll += move
                     if time.monotonic() >= deadline:
                         break
-                    time.sleep(0.05)
+                    time.sleep(0.02)
         except KeyboardInterrupt:
             pass
         finally:
@@ -1121,6 +1184,60 @@ def _vtrunc(s, width):
         vis += 1
         i += 1
     return "".join(out)
+
+
+def frame_width(cols, requested=None, floor=72, cap=160):
+    """Width to draw the frame at, for a terminal `cols` columns wide.
+
+    The frame must NEVER be wider than the terminal. An over-wide frame wraps, and
+    every wrapped line costs an extra row -- so on a terminal that is already too
+    short, drawing too wide makes the vertical problem worse. The floor exists to
+    keep the panels legible, so it only applies when there is room for it.
+    """
+    w = requested or cols
+    if cols < floor:
+        return max(1, min(w, cols))
+    return max(floor, min(w, cap))
+
+
+def viewport(lines, height, offset):
+    """An htop-style window over a frame that may be taller than the terminal.
+
+    The TOP is shown by default (offset 0) and the caller moves offset with the
+    scroll keys -- the opposite of what a plain write does, which scrolls the
+    screen and leaves you looking at the bottom of the frame.
+
+    Returns (visible, offset, hidden_above, hidden_below). offset is clamped, so
+    the caller can store the returned value back and repeated scrolling cannot
+    drift past the end.
+    """
+    n = len(lines)
+    if height <= 0 or n <= height:
+        return list(lines), 0, 0, 0
+    off = max(0, min(int(offset or 0), n - height))
+    return list(lines[off:off + height]), off, off, n - off - height
+
+
+def scroll_delta(key, page):
+    """What a keypress does to the scroll position.
+
+    Returns rows to scroll (positive is down), the sentinels "top" and "bottom",
+    or None when the key does not scroll. Pure, so the whole key map is testable
+    without a terminal.
+    """
+    if key in ("j", "\033[B"):          # j, down arrow
+        return 1
+    if key in ("k", "\033[A"):          # k, up arrow
+        return -1
+    if key in (" ", "\033[6~"):         # space, PageDown
+        return page
+    if key in ("b", "\033[5~"):         # b, PageUp
+        return -page
+    if key == "g":
+        return "top"
+    if key == "G":
+        return "bottom"
+    return None
 
 
 # --------------------------------------------------------------------------------------

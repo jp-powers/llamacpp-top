@@ -30,7 +30,10 @@ terminal.
 - **Events** — model load/unload transitions as the router swaps models
 - **Hints** — short, actionable nudges (acceptance near the break-even point, memory close
   to the ceiling, a slot near its context limit, requests queued)
-- **Keyboard** — `p` pause, `r` reset history, `q` quit
+- **Keyboard** — `p` pause, `r` reset history, `q` quit, and scrolling (below)
+- **Fits a small terminal** — the dashboard is usually taller than the window, so it
+  anchors at the **top** (like `htop`) and spends one row on a position indicator rather
+  than letting the screen scroll off to the bottom
 - **Scriptable** — `--once`, `--json`, `--raw`, `--frames`
 
 ## Why another one
@@ -131,6 +134,20 @@ llamacpp-top --key-file /etc/llama/api-key
 | `--no-color` | plain output (also honours `NO_COLOR`) |
 
 While running: **`p`** pause/resume, **`r`** reset history, **`q`** quit (Ctrl+C also works).
+
+Scrolling — the dashboard is taller than most terminal windows:
+
+| key | |
+|---|---|
+| `j` / `↓`, `k` / `↑` | scroll one row |
+| `space` / `PgDn`, `b` / `PgUp` | scroll a page |
+| `g`, `G` | top, bottom |
+
+It shows the top by default and adds a `lines N-M of T` row while there is more to
+see — so on a short terminal you read it from the top down instead of being dumped at
+the bottom of the frame. The frame is also never drawn wider than the terminal: an
+over-wide frame wraps, and every wrapped line costs an extra row, which would make a
+short terminal worse.
 
 When stdout is not a terminal the live view refuses to run — use `--once` (or
 `--force`). This keeps it safe in cron and pipes.

@@ -399,5 +399,102 @@ class TestSlotContextAccounting(unittest.TestCase):
         self.assertNotIn('(nt.get("n_decoded", 0) or 0)', src)
 
 
+class TestSmallTerminals(unittest.TestCase):
+    """A terminal shorter than the frame must not leave you at the bottom of it.
+
+    The live loop wrote the whole frame after \\033[H\\033[2J, so a frame taller
+    than the terminal scrolled the screen: the top went off and what you were left
+    looking at was the bottom, with no way back up. htop anchors at the top and
+    lets you scroll down, so these cover the arithmetic that does that.
+    """
+
+    L = [str(i) for i in range(50)]
+
+    # --- viewport
+
+    def test_a_frame_that_fits_is_shown_whole(self):
+        vis, off, above, below = lt.viewport(self.L[:10], 24, 0)
+        self.assertEqual(vis, self.L[:10])
+        self.assertEqual((off, above, below), (0, 0, 0))
+
+    def test_the_top_is_shown_first(self):
+        vis, off, above, below = lt.viewport(self.L, 10, 0)
+        self.assertEqual(vis, self.L[:10])
+        self.assertEqual((off, above, below), (0, 0, 40))
+
+    def test_scrolling_down_moves_the_window(self):
+        vis, off, above, below = lt.viewport(self.L, 10, 5)
+        self.assertEqual(vis, self.L[5:15])
+        self.assertEqual((above, below), (5, 35))
+
+    def test_scrolling_past_the_end_clamps(self):
+        vis, off, above, below = lt.viewport(self.L, 10, 999)
+        self.assertEqual(off, 40)
+        self.assertEqual(vis, self.L[40:50])
+        self.assertEqual(below, 0)
+
+    def test_scrolling_above_the_top_clamps(self):
+        vis, off, above, _ = lt.viewport(self.L, 10, -7)
+        self.assertEqual((off, above), (0, 0))
+        self.assertEqual(vis, self.L[:10])
+
+    def test_a_none_offset_is_the_top(self):
+        self.assertEqual(lt.viewport(self.L, 10, None)[1], 0)
+
+    def test_a_degenerate_height_shows_everything(self):
+        for h in (0, -3):
+            vis, off, _, _ = lt.viewport(self.L, h, 5)
+            self.assertEqual(vis, self.L)
+            self.assertEqual(off, 0)
+
+    def test_every_line_is_reachable_by_scrolling(self):
+        seen, off = set(), 0
+        while True:
+            vis, off, _, below = lt.viewport(self.L, 10, off)
+            seen.update(vis)
+            if not below:
+                break
+            off += 1
+        self.assertEqual(len(seen), len(self.L))
+
+    # --- frame_width
+
+    def test_a_wide_terminal_keeps_the_floor_and_the_cap(self):
+        self.assertEqual(lt.frame_width(200), 160)
+
+    def test_a_narrow_terminal_is_never_exceeded(self):
+        """Wider than the terminal means wrapping, and a wrapped line costs an
+        extra ROW -- which makes a short terminal worse, not better."""
+        for cols in (20, 40, 60, 71):
+            self.assertLessEqual(lt.frame_width(cols), cols)
+
+    def test_a_requested_width_is_capped_at_the_terminal(self):
+        self.assertLessEqual(lt.frame_width(50, requested=120), 50)
+
+    def test_a_requested_width_still_meets_the_floor_when_there_is_room(self):
+        self.assertEqual(lt.frame_width(200, requested=80), 80)
+
+    def test_the_ordinary_case(self):
+        self.assertEqual(lt.frame_width(100), 100)
+
+    # --- scroll_delta (the key map)
+
+    def test_scroll_keys(self):
+        self.assertEqual(lt.scroll_delta("j", 10), 1)
+        self.assertEqual(lt.scroll_delta("\033[B", 10), 1)
+        self.assertEqual(lt.scroll_delta("k", 10), -1)
+        self.assertEqual(lt.scroll_delta("\033[A", 10), -1)
+        self.assertEqual(lt.scroll_delta(" ", 10), 10)
+        self.assertEqual(lt.scroll_delta("\033[6~", 10), 10)
+        self.assertEqual(lt.scroll_delta("b", 10), -10)
+        self.assertEqual(lt.scroll_delta("\033[5~", 10), -10)
+        self.assertEqual(lt.scroll_delta("g", 10), "top")
+        self.assertEqual(lt.scroll_delta("G", 10), "bottom")
+
+    def test_other_keys_do_not_scroll(self):
+        for k in ("q", "p", "r", "x", None, "\033"):
+            self.assertIsNone(lt.scroll_delta(k, 10))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

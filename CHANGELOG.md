@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.3
+
+### Fixed
+- **A terminal shorter than the dashboard dumped you at the bottom of it.** The live loop
+  cleared the screen and then wrote the whole frame, so a frame taller than the terminal
+  scrolled it: the header went off the top and what you were left looking at was the last
+  few panels, with no way back up. It now anchors at the **top**, like `htop`, and spends
+  one row on a `lines N-M of T` position indicator while there is more to see. It also no
+  longer emits a trailing newline after the frame, which would scroll by one row when the
+  frame filled the screen exactly and put every subsequent row in the wrong place.
+
+### Added
+- **Scrolling**: `j`/`↓` and `k`/`↑` a row, `space`/`PgDn` and `b`/`PgUp` a page, `g`/`G`
+  to the top/bottom. Arrow and page keys arrive as escape sequences, so the key reader now
+  consumes the whole sequence instead of seeing a lone ESC plus two phantom presses.
+- **The frame is never drawn wider than the terminal.** It was floored at 72 columns
+  regardless, which made a narrower terminal wrap every line — and each wrapped line costs
+  an extra row, so drawing too wide made the vertical problem worse. The floor now applies
+  only when there is room for it (`frame_width`).
+- `viewport`, `frame_width` and `scroll_delta` are pure helpers, so the whole layout and
+  key map is testable without a terminal (`TestSmallTerminals`, 15 cases). Verified end to
+  end in an 18-row pty: 18 content lines drawn (no scroll), `lines 1-17 of 53 · 36 below`
+  by default, `j` moves the window, `G` lands on `lines 37-53 of 53 · 36 above`.
+
 ## 0.2.2
 
 ### Fixed
