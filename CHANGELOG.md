@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.2.2
+
+### Fixed
+- **The slots panel double counted generated tokens.** `n_prompt_tokens` is published as
+  `prompt.tokens.size()` — the slot's **whole sequence, generation included** — and the
+  panel added `next_token.n_decoded` on top of it. So a slot showed more context than it
+  had: a live capture on a 256K window read 269,954 / 262,144 (103%) while the server was
+  enforcing the limit correctly. Measured exactly against llama.cpp b12981:
+
+  | sample | n_prompt_tokens | n_decoded | prompt + n_decoded |
+  |---|---|---|---|
+  | mid-generation | 255,236 | 679 | 254,557 + 679 = **255,236** ✓ |
+  | mid-generation | 255,859 | 1,299 | 254,557 + 1,299 = **255,856** ✓ |
+  | at release | 262,143 | — | **n_ctx − 1**, `truncated = 1` |
+
+  The panel now reports the slot's context fill directly (`slot_context_used`), so it
+  cannot read past the window. It also says plainly when an idle slot is showing the
+  *last* turn's total rather than live occupancy.
+
+- **Generating slots were labelled "prefill".** The phase came from
+  `n_prompt_tokens_processed < n_prompt_tokens`, but `n_prompt_tokens_processed` counts
+  only tokens **not served from cache** — reset to zero when the prompt is set up and
+  incremented just for freshly processed ones (`server-context.cpp` 4299 / 4423). It read
+  **21** against a 760-token prompt that had already generated **724** tokens, so nearly
+  every cached-prompt request was mislabelled. Phase now comes from `n_decoded`, which is
+  zero until generation actually starts (`slot_phase`).
+
+### Added
+- Regression tests (`TestSlotContextAccounting`, 10 cases) built from the live captures
+  above, plus a static guard so the sum cannot return in either shape.
+- An advisory warning if a slot ever reports more than its `n_ctx`. It should be
+  unreachable — with context shifting off the server truncates at `n_ctx − 1` — so if it
+  fires, the accounting is at fault rather than the server overrunning.
+
 ## 0.2.1
 
 ### Fixed

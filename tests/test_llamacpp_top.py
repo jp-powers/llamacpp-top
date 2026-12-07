@@ -327,5 +327,77 @@ class TestNeverOrdersALoad(unittest.TestCase):
         self.assertNotIn("(ms[0] if ms else None)", src)
 
 
+class TestSlotContextAccounting(unittest.TestCase):
+    """The slots panel must show how full a slot IS, not how full it would be.
+
+    n_prompt_tokens is published as prompt.tokens.size() -- the slot's whole
+    sequence, generation included. Adding next_token.n_decoded on top of it
+    double counts the generation, which is how a slot came to read 269,954 /
+    262,144 on a 256K window. Every figure below was captured live from
+    llama.cpp b12981 on the A9 on 2026-12-07, so these are regressions against
+    the real server rather than synthetic cases.
+    """
+
+    @staticmethod
+    def _slot(prompt_tokens, n_ctx=262144, decoded=None, processed=None, processing=True):
+        s = {"id": 2, "n_ctx": n_ctx, "n_prompt_tokens": prompt_tokens,
+             "n_prompt_tokens_processed": processed or 0, "is_processing": processing}
+        # next_token arrives as a LIST holding one dict from the real server.
+        s["next_token"] = [{"n_decoded": decoded}] if decoded is not None else []
+        return s
+
+    def test_the_generated_tokens_are_already_included(self):
+        """255,236 at n_decoded 679 was prompt 254,557 + 679 -- not 255,236 + 679."""
+        s = self._slot(255236, decoded=679, processed=254558)
+        self.assertEqual(lt.slot_context_used(s), 255236)
+        self.assertLess(lt.slot_context_used(s) / s["n_ctx"], 1.0)
+
+    def test_the_second_live_sample(self):
+        s = self._slot(255859, decoded=1299, processed=254558)
+        self.assertEqual(lt.slot_context_used(s), 255859)
+        self.assertEqual(lt.slot_context_used(s) - 1299, 254560)
+
+    def test_the_truncation_point_is_not_over_100_percent(self):
+        """The last live sample before release. The old sum rendered it as 103%."""
+        during = self._slot(262101, decoded=7541, processed=254558)
+        self.assertLessEqual(lt.slot_context_used(during), during["n_ctx"])
+        self.assertLess((262101 + 7541) / during["n_ctx"], 2.0)  # what the old code did
+
+    def test_release_value_is_capped_one_below_n_ctx(self):
+        """The server truncates at n_ctx - 1; an idle slot keeps that total."""
+        s = self._slot(262143, decoded=None, processing=False)
+        self.assertEqual(lt.slot_context_used(s), s["n_ctx"] - 1)
+
+    def test_an_idle_slot_keeps_the_last_turns_total(self):
+        s = self._slot(151709, decoded=None, processing=False)
+        self.assertEqual(lt.slot_context_used(s), 151709)
+
+    def test_every_shape_of_next_token_is_tolerated(self):
+        for nt in ([], None, {}, [None], [{"n_decoded": 5}], {"n_decoded": 5}):
+            s = self._slot(1000)
+            s["next_token"] = nt
+            self.assertEqual(lt.slot_context_used(s), 1000)
+
+    def test_phase_is_gen_once_tokens_are_decoded(self):
+        self.assertEqual(lt.slot_phase(self._slot(760, decoded=724, processed=21)), "gen")
+
+    def test_phase_is_prefill_before_any_token_is_decoded(self):
+        self.assertEqual(lt.slot_phase(self._slot(254558, decoded=0, processed=254558)), "prefill")
+
+    def test_a_cached_prompt_is_still_labelled_gen(self):
+        """n_prompt_tokens_processed counts only freshly processed tokens, so it
+        read 21 against a 760-token prompt that had generated 724. Comparing it
+        with n_prompt_tokens called that 'prefill'."""
+        s = self._slot(760, decoded=724, processed=21)
+        self.assertLess(s["n_prompt_tokens_processed"], s["n_prompt_tokens"])
+        self.assertEqual(lt.slot_phase(s), "gen")
+
+    def test_the_double_count_is_gone_from_the_source(self):
+        """Static guard: the sum cannot come back in either shape."""
+        src = MODULE.read_text()
+        self.assertNotIn('n_prompt_tokens") or 0) + ', src)
+        self.assertNotIn('(nt.get("n_decoded", 0) or 0)', src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

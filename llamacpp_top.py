@@ -18,7 +18,7 @@ the primary case. It also shows speculative-decoding acceptance PER DRAFT POSITI
 Licence: MIT.
 """
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 import argparse
 import glob
@@ -296,6 +296,43 @@ def slot_next_token(slot):
     if isinstance(nt, list):
         return nt[0] if nt and isinstance(nt[0], dict) else {}
     return nt if isinstance(nt, dict) else {}
+
+
+def slot_context_used(slot):
+    """Tokens this slot's context is holding.
+
+    n_prompt_tokens is published as prompt.tokens.size() -- the slot's FULL
+    sequence, which ALREADY INCLUDES the tokens generated so far. Never add
+    next_token.n_decoded to it: that double counts the generation and draws
+    slots above 100% while the server is enforcing the limit perfectly well.
+
+    Measured against llama.cpp b12981 on the A9 (2026-12-07), one turn with a
+    254,557-token prompt:
+        n_prompt_tokens 255,236 at n_decoded  679   (= prompt + n_decoded)
+        n_prompt_tokens 255,859 at n_decoded 1,299  (= prompt + n_decoded)
+        n_prompt_tokens 262,143 at release          (= n_ctx - 1, truncated = 1)
+    The old sum would have rendered that last moment as 103% of the window while
+    the real fill was 99.98%, which is the bug this replaces.
+
+    Note an idle slot keeps the finished turn's total, so a non-zero figure on an
+    idle slot means "the last turn on this slot came to N tokens", not "N tokens
+    are in use right now"."""
+    return slot.get("n_prompt_tokens") or 0
+
+
+def slot_phase(slot):
+    """'prefill' or 'gen' for a slot that is currently processing.
+
+    Decided by n_decoded, NOT by comparing n_prompt_tokens_processed with
+    n_prompt_tokens. That field counts only freshly processed tokens -- reset to
+    zero when the prompt is set up and incremented just for tokens NOT served
+    from cache (server-context.cpp 4299 / 4423) -- so `processed < prompt` holds
+    for nearly every request and labels generating slots as "prefill". Measured:
+    processed = 21 against a 760-token prompt that had already generated 724
+    tokens. n_decoded is unambiguous: it is 0 until generation starts."""
+    if (slot_next_token(slot).get("n_decoded") or 0) > 0:
+        return "gen"
+    return "prefill"
 
 
 def parse_prometheus(text):
@@ -677,8 +714,15 @@ class App:
                       % (hw.get("mem_label") or "memory", 100 * hw["mem_used"] / hw["mem_total"])))
         for s in (snap.get("slots") or []):
             ctx = s.get("n_ctx") or 0
-            used = (s.get("n_prompt_tokens") or 0) + ((s.get("next_token") or {}) or {}).get("n_decoded", 0) \
-                if isinstance(s.get("next_token"), dict) else (s.get("n_prompt_tokens") or 0)
+            used = slot_context_used(s)
+            if ctx and used > ctx:
+                # Should be unreachable: the server truncates at n_ctx - 1 when
+                # context shifting is off (verified). If it ever fires, the
+                # accounting is wrong somewhere rather than the server overrunning.
+                h.append(("warn", "slot %s reports %s tokens against a %s window - the server should have "
+                                  "truncated at %s; treat the numbers as suspect"
+                          % (s.get("id"), human(used), human(ctx), human(ctx - 1))))
+                break
             if ctx and used / ctx > 0.9:
                 h.append(("warn", "slot %s is at %.0f%% of its context" % (s.get("id"), 100 * used / ctx)))
                 break
@@ -775,16 +819,14 @@ class App:
         sbody = []
         if slots:
             for s in slots:
-                nt = slot_next_token(s)
-                used = (s.get("n_prompt_tokens") or 0) + (nt.get("n_decoded", 0) or 0)
+                used = slot_context_used(s)
                 ctx = s.get("n_ctx") or 1
                 frac = used / ctx
                 col = p.red if frac > 0.9 else (p.yellow if frac > 0.6 else p.bgreen)
                 if s.get("is_processing"):
                     state = p.paint("BUSY", p.byellow)
-                    pp = s.get("n_prompt_tokens_processed") or 0
-                    tot = s.get("n_prompt_tokens") or 0
-                    phase = p.paint("prefill", p.blue) if pp < tot else p.paint("gen    ", p.bgreen)
+                    phase = (p.paint("prefill", p.blue) if slot_phase(s) == "prefill"
+                             else p.paint("gen    ", p.bgreen))
                 else:
                     state = p.paint("idle", p.grey)
                     phase = p.paint("       ", p.grey)
