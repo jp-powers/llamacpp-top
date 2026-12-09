@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2
+
+### Fixed
+- **Scrolling only repainted on the refresh tick.** A keypress changed the scroll
+  offset, but the frame was not redrawn until the next poll — so a wheel notch or arrow
+  press could take up to `-i` seconds to appear, which reads as dropped/laggy input.
+  The live loop now draws from the **current snapshot immediately** on any key that
+  changes the view (scroll, pause, focus, reset), with no re-poll and no extra sparkline
+  sample. `--frames` still counts refresh cycles, not repaints.
+
 ## 0.3.1
 
 ### Fixed

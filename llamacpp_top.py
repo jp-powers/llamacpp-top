@@ -20,7 +20,7 @@ shows speculative-decoding acceptance PER DRAFT POSITION
 Licence: MIT.
 """
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 import argparse
 import glob
@@ -1293,19 +1293,21 @@ class App:
             self.push_history(snap, {})
             drawn = 0
             self.scroll = 0            # first body row shown; 0 = top
-            while True:
-                t0 = time.monotonic()
-                if not self.paused:
-                    snap = self.poll()
-                    rates = self.rates(snap)
-                    self.push_history(snap, rates)
-                header, body, footer = self.render_parts(snap, rates)
+
+            def draw(snapshot, rt):
+                """Render and paint one frame from the CURRENT snapshot -- no polling.
+
+                Called on the refresh tick AND immediately on a keypress, so a scroll or
+                focus change repaints at once instead of waiting out the interval.
+                Returns (body_rows, body_len) for the key handling.
+                """
+                header, body, footer = self.render_parts(snapshot, rt)
                 if self.paused:
                     footer = footer + [p.paint("  PAUSED", p.byellow)]
                 rows = max(2, shutil.get_terminal_size((100, 30)).lines)
                 # htop-style: the header (title + Models) and the footer (key hints)
                 # are pinned; ONLY the body scrolls, so the top and bottom never move.
-                # Spend one row on a position indicator while the body is scrolled.
+                # Spend one row on a position indicator while the body overflows.
                 avail = max(1, rows - len(header) - len(footer))
                 overflow = len(body) > avail
                 body_rows = max(1, (avail - 1) if overflow else avail)
@@ -1321,6 +1323,15 @@ class App:
                 # scrolls by one row and every later row lands in the wrong place.
                 sys.stdout.write("\033[H\033[2J" + "\n".join(header + visible + footer))
                 sys.stdout.flush()
+                return body_rows, len(body)
+
+            while True:
+                t0 = time.monotonic()
+                if not self.paused:
+                    snap = self.poll()
+                    rates = self.rates(snap)
+                    self.push_history(snap, rates)
+                body_rows, body_len = draw(snap, rates)
                 drawn += 1
                 if self.args.frames and drawn >= self.args.frames:
                     break
@@ -1328,33 +1339,48 @@ class App:
                 while True:            # scroll · pause · reset · focus · quit
                     k = self._readkey_seq()
                     mo = parse_mouse(k) if mouse_on else None
+                    redraw = False
                     if mo:
                         delta = scroll_delta_mouse(mo[0])
                         if delta:
-                            self.scroll = max(0, self.scroll + delta)
+                            new = max(0, self.scroll + delta)
+                            redraw = new != self.scroll
+                            self.scroll = new
                     elif k in ("q", "Q"):
                         raise KeyboardInterrupt
                     elif k in ("p", "P"):
                         self.paused = not self.paused
+                        redraw = True
                     elif k in ("r", "R"):
                         for dq in self.hist.values():
                             dq.clear()
                         for dq in self.hist_pm.values():
                             dq.clear()
                         self.events.clear()
+                        redraw = True
                     elif k in ("m", "M") and len(self.resident_ids) > 1:
                         # cycle the detail panels: model 0, model 1, ..., back to all
                         self.focus = 0 if self.focus is None else self.focus + 1
                         if self.focus >= len(self.resident_ids):
                             self.focus = None
+                        redraw = True
                     else:
                         move = scroll_delta(k, max(1, body_rows - 1))
                         if move == "top":
-                            self.scroll = 0
+                            new = 0
                         elif move == "bottom":
-                            self.scroll = len(body)
+                            new = body_len
                         elif move:
-                            self.scroll += move
+                            new = max(0, self.scroll + move)
+                        else:
+                            new = self.scroll
+                        redraw = new != self.scroll
+                        self.scroll = new
+                    if redraw:
+                        # Repaint immediately from the SAME snapshot: no re-poll and no
+                        # history push, so scrolling reacts instantly and does not rack up
+                        # sparkline samples or network calls.
+                        body_rows, body_len = draw(snap, rates)
                     if time.monotonic() >= deadline:
                         break
                     time.sleep(0.02)
