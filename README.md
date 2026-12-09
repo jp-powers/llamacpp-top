@@ -9,9 +9,9 @@ terminal.
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue.svg)](pyproject.toml)
 
-![llamacpp-top showing four busy slots, speculative-decoding acceptance by draft position, hardware telemetry and the server log](docs/screenshot.png)
+![llamacpp-top showing two resident models with their own slot sets, per-model throughput, speculative-decoding acceptance by draft position, hardware telemetry and the server log](docs/screenshot.png)
 
-*Real output, captured under a four-stream load — not a mock-up.*
+*Real output from a box holding two models at once, captured under load — not a mock-up.*
 
 
 ## Features
