@@ -647,5 +647,77 @@ class TestSpecBreakdownTakesOneModel(unittest.TestCase):
         self.assertIsNone(lt.App.spec_breakdown({}, {})["overall_pct"])
 
 
+class TestMouse(unittest.TestCase):
+    """The SGR (1006) mouse encoding -- easy to get subtly wrong, so it is pinned."""
+
+    def test_wheel_down_and_up(self):
+        self.assertEqual(lt.parse_mouse("\033[<65;12;4M"), ("wheeldown", 12, 4))
+        self.assertEqual(lt.parse_mouse("\033[<64;12;4M"), ("wheelup", 12, 4))
+
+    def test_wheel_horizontal(self):
+        self.assertEqual(lt.parse_mouse("\033[<66;1;1M")[0], "wheelleft")
+        self.assertEqual(lt.parse_mouse("\033[<67;1;1M")[0], "wheelright")
+
+    def test_button_press_and_release(self):
+        self.assertEqual(lt.parse_mouse("\033[<0;5;5M"), ("press", 5, 5))
+        self.assertEqual(lt.parse_mouse("\033[<0;5;5m"), ("release", 5, 5))
+
+    def test_modifiers_do_not_confuse_the_wheel(self):
+        # shift(4) / alt(8) / ctrl(16) are OR-ed into the button code
+        self.assertEqual(lt.parse_mouse("\033[<68;1;1M")[0], "wheelup")      # 64 | 4
+        self.assertEqual(lt.parse_mouse("\033[<81;1;1M")[0], "wheeldown")    # 65 | 16
+
+    def test_non_mouse_sequences_are_none(self):
+        for s in ("\033[A", "\033[5~", "q", "", None, "\033[<not;a;mouse>"):
+            self.assertIsNone(lt.parse_mouse(s))
+
+    def test_wheel_scrolls_three_rows(self):
+        self.assertEqual(lt.scroll_delta_mouse("wheelup"), -3)
+        self.assertEqual(lt.scroll_delta_mouse("wheeldown"), 3)
+        self.assertIsNone(lt.scroll_delta_mouse("press"))
+        self.assertIsNone(lt.scroll_delta_mouse(None))
+
+
+class TestFixedFrame(unittest.TestCase):
+    """render_parts splits the frame so ONLY the body scrolls (htop-style)."""
+
+    @staticmethod
+    def _app():
+        app = TestMultiModel()._app()
+        return app
+
+    def _parts(self):
+        app = self._app()
+        snap = app.poll()
+        return app, snap, app.render_parts(snap, app.rates(snap))
+
+    def test_three_parts_each_a_list(self):
+        _, _, (H, B, F) = self._parts()
+        self.assertIsInstance(H, list)
+        self.assertIsInstance(B, list)
+        self.assertIsInstance(F, list)
+
+    def test_header_holds_the_title_and_the_models_summary(self):
+        _, _, (H, B, F) = self._parts()
+        self.assertTrue(H[0].startswith("llamacpp-top"))
+        self.assertIn("Models", "\n".join(H))
+        # the summary must NOT be in the scrolling body, or it would scroll away
+        self.assertNotIn("Models (2 resident)", "\n".join(B))
+
+    def test_body_holds_the_scrolling_panels(self):
+        _, _, (H, B, F) = self._parts()
+        self.assertTrue(any("Slots" in ln for ln in B))
+        self.assertTrue(any("Hardware" in ln for ln in B))
+
+    def test_footer_holds_the_key_hints(self):
+        _, _, (H, B, F) = self._parts()
+        self.assertTrue(any("q quit" in ln for ln in F))
+
+    def test_render_lines_is_header_plus_body_plus_footer(self):
+        app, snap, (H, B, F) = self._parts()
+        rates = app.rates(snap)
+        self.assertEqual(app.render_lines(snap, rates), H + B + F)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

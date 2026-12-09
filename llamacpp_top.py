@@ -20,7 +20,7 @@ shows speculative-decoding acceptance PER DRAFT POSITION
 Licence: MIT.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 import argparse
 import glob
@@ -871,29 +871,30 @@ class App:
         lines.append(bot)
         return lines
 
-    def render_lines(self, snap, rates):
-        """The frame as a list of lines.
+    def render_parts(self, snap, rates):
+        """The frame split into (header, body, footer).
 
-        A list rather than a string because the live loop has to know how many
-        lines it is about to draw: it clips the frame to the terminal height and
-        scrolls within it (see viewport), and it cannot do that from a joined
-        string without splitting it up again.
+        The header (title bar + the Models summary) is drawn FIXED at the top and
+        the footer (key hints) FIXED at the bottom, the way htop pins its meters;
+        ONLY the body scrolls. Lists of lines rather than one string, because the
+        live loop must know how many rows each part takes so it can scroll just the
+        body (see viewport).
         """
         p = self.pal
         cols = shutil.get_terminal_size((100, 30)).columns
         w = frame_width(cols, self.args.width)
-        L = []
+        H, B, F = [], [], []
 
-        # --- header
+        # --- fixed header: title bar -------------------------------------------------
         stale = snap.get("error")
         if stale and self.last_good:
             # A transient timeout must not wipe the screen: keep showing the last good
             # values and flag them as stale.
             snap = self.last_good
         elif stale:
-            L.append(p.paint("  " + stale, p.bred))
-            L.append(p.paint("  " + (snap.get("hint") or "check: systemctl status llama-server"), p.grey))
-            return L
+            H.append(p.paint("  " + stale, p.bred))
+            H.append(p.paint("  " + (snap.get("hint") or "check: systemctl status llama-server"), p.grey))
+            return H, B, F
 
         act = snap.get("active")
         loaded = snap.get("loaded") or []
@@ -904,10 +905,10 @@ class App:
         up = (time.clock_gettime(time.CLOCK_MONOTONIC) - self.svc_start) if self.svc_start else snap.get("uptime", 0)
         right = "%s%s  ·  service up %s  ·  %s" % ("llama.cpp " if ver else "", ver,
                                                    dur(up), time.strftime("%H:%M:%S"))
-        L.append(p.paint(head, p.bold) + " " * max(1, w - len(head) - len(right)) + p.paint(right, p.grey))
-        L.append(p.paint("─" * w, p.grey))
+        H.append(p.paint(head, p.bold) + " " * max(1, w - len(head) - len(right)) + p.paint(right, p.grey))
+        H.append(p.paint("─" * w, p.grey))
         if stale:
-            L.append(p.paint("  ! %s   (showing last good values)" % stale, p.bred))
+            H.append(p.paint("  ! %s   (showing last good values)" % stale, p.bred))
 
         # --- resident models -------------------------------------------------------
         # A --models-max N router can hold several models at once, each with its OWN
@@ -958,9 +959,13 @@ class App:
                          p.paint("  (naming one would load it)", p.grey))
         if not mbody:
             mbody.append(p.paint("  (no models reported by the server)", p.grey))
-        L += self.panel("Models" + (" (%d resident)" % len(residents) if multi else ""), mbody, w, p.blue)
-        L.append("")
+        # The Models summary belongs to the FIXED header: it stays on screen while the
+        # body scrolls, so you never lose sight of what is resident.
+        H += self.panel("Models" + (" (%d resident)" % len(residents) if multi else ""), mbody, w, p.blue)
+        H.append("")
 
+        # --- everything below is the scrollable BODY ---------------------------------
+        L = B
         # --- per-model detail: slots, throughput, speculative decoding --------------
         detail = residents
         if self.focus is not None and residents:
@@ -1161,8 +1166,10 @@ class App:
             L += self.panel("Events", eb, w, p.magenta)
             L.append("")
 
+        # --- fixed footer (key hints). The position indicator is added by the live
+        #     loop, since only it knows the terminal height.
         if self.args.once:
-            L.append(p.paint("  one-shot snapshot (--once)  ·  %s"
+            F.append(p.paint("  one-shot snapshot (--once)  ·  %s"
                              % ("colour on" if p.on else "colour off"), p.grey))
         else:
             focus_txt = ""
@@ -1170,50 +1177,71 @@ class App:
                 focus_txt = "  ·  m focus%s" % (
                     " (%s)" % self.resident_ids[self.focus % len(self.resident_ids)]
                     if self.focus is not None else "")
-            L.append(p.paint("  j/k scroll  ·  space/b page  ·  g/G top/bottom  ·  p pause  ·  "
-                             "r reset%s  ·  q quit  ·  refresh %gs  ·  %s%s" % (
-                focus_txt, self.args.interval, "colour on" if p.on else "colour off",
-                ("  ·  key from %s" % self.key_source) if self.key_source else ""), p.grey))
-        return L
+            F.append(p.paint(
+                "  ↑/↓ scroll  ·  wheel scrolls  ·  space/b page  ·  g/G top/bottom  ·  "
+                "p pause  ·  r reset%s  ·  q quit  ·  refresh %gs  ·  %s%s" % (
+                    focus_txt, self.args.interval, "colour on" if p.on else "colour off",
+                    ("  ·  key from %s" % self.key_source) if self.key_source else ""), p.grey))
+        return H, B, F
+
+    def render_lines(self, snap, rates):
+        """The whole frame as one flat list: header + body + footer (--once, tests)."""
+        H, B, F = self.render_parts(snap, rates)
+        return H + B + F
 
     def render(self, snap, rates):
-        """The whole frame as one string.
-
-        --once and the CLI helpers use this. The live loop uses render_lines()
-        instead, because it has to clip the frame to the terminal height and
-        scroll within it, and that needs the individual lines."""
+        """The whole frame as one string (--once and the CLI helpers)."""
         return "\n".join(self.render_lines(snap, rates))
 
     @staticmethod
     def _readkey(timeout=0.0):
+        """One byte from the controlling terminal, or None if nothing is ready.
+
+        Reads the RAW fd with os.read, not sys.stdin.read: sys.stdin is buffered, so
+        the first read() slurps a whole multi-byte escape sequence into Python's
+        buffer, after which a select() on the fd reports "not readable" even though
+        bytes remain -- which split arrows and SGR mouse reports into a lone ESC plus
+        phantom presses. os.read returns exactly the bytes the kernel has, so select
+        and the read always agree.
+        """
         if not select or not sys.stdin.isatty():
             return None
         try:
-            dr, _, _ = select.select([sys.stdin], [], [], timeout)
-            return sys.stdin.read(1) if dr else None
+            dr, _, _ = select.select([sys.stdin.fileno()], [], [], timeout)
+            if not dr:
+                return None
+            b = os.read(sys.stdin.fileno(), 1)
+            return b.decode("utf-8", "replace") if b else None
         except Exception:
             return None
 
     def _readkey_seq(self):
-        """One keypress as a string, arrow and page keys included.
+        """One keypress as a string, full escape sequences included.
 
-        Arrow and page keys arrive as escape sequences ("\\033[A" is up), and
-        _readkey() reads a single byte -- so a bare read sees a lone ESC and then
-        "[" and "A" as two phantom presses. The follow-on bytes are read with a
-        short timeout: ample on a local terminal, and it does not stall the
-        refresh loop when the key really was Escape."""
+        Arrow and page keys arrive as CSI sequences ("\\033[A" is up) and mouse
+        reports as SGR sequences ("\\033[<64;10;5M"); _readkey() reads a single
+        byte, so a bare read sees a lone ESC and then "[" and "A" as phantom
+        presses. A whole sequence is consumed here -- CSI/SS3 ends at the first
+        final byte (0x40-0x7E) -- so a mouse report arrives intact instead of being
+        chopped after three bytes. Follow-on bytes use a short timeout, so a real
+        Escape key does not stall the refresh loop."""
         k = self._readkey()
         if k != "\033":
             return k
-        seq = ""
-        for _ in range(3):
-            c = self._readkey(0.02)
-            if c is None:
-                break
-            seq += c
-            if c.isalpha() or c == "~":
-                break
-        return "\033" + seq
+        seq = "\033"
+        c = self._readkey(0.02)
+        if c is None:
+            return seq
+        seq += c
+        if c in ("[", "O"):
+            while True:
+                c = self._readkey(0.02)
+                if c is None:
+                    break
+                seq += c
+                if "\x40" <= c <= "\x7e":        # CSI/SS3 final byte
+                    break
+        return seq
 
     # --- loop -------------------------------------------------------------------------
     def run(self):
@@ -1247,7 +1275,12 @@ class App:
             return 2
 
         p = self.pal
-        sys.stdout.write("\033[?25l")  # hide cursor
+        # Mouse-wheel reporting needs a tty on both ends; leave it off otherwise.
+        mouse_on = bool(self.args.mouse) and sys.stdout.isatty() and select and sys.stdin.isatty()
+        sys.stdout.write("\033[?25l")                 # hide cursor
+        if mouse_on:
+            sys.stdout.write("\033[?1000h\033[?1006h")  # wheel events, SGR encoding
+        sys.stdout.flush()
         if select and sys.stdin.isatty():
             try:
                 self._oldterm = termios.tcgetattr(sys.stdin)
@@ -1259,64 +1292,69 @@ class App:
             rates = self.rates(snap)
             self.push_history(snap, {})
             drawn = 0
-            self.scroll = 0            # rows scrolled off the top; 0 = htop-style top-anchored
+            self.scroll = 0            # first body row shown; 0 = top
             while True:
                 t0 = time.monotonic()
                 if not self.paused:
                     snap = self.poll()
                     rates = self.rates(snap)
                     self.push_history(snap, rates)
-                lines = self.render_lines(snap, rates)
+                header, body, footer = self.render_parts(snap, rates)
                 if self.paused:
-                    lines.append(p.paint("  PAUSED", p.byellow))
-                # Clip to the terminal and scroll within it. The dashboard is
-                # routinely taller than a small terminal, and simply writing it out
-                # scrolls the screen, which leaves you staring at the BOTTOM of the
-                # frame with no way up. Anchor at the top instead, and spend one row
-                # on a position indicator when there is more to see.
+                    footer = footer + [p.paint("  PAUSED", p.byellow)]
                 rows = max(2, shutil.get_terminal_size((100, 30)).lines)
-                clipped = len(lines) > rows
-                height = (rows - 1) if clipped else len(lines)
-                visible, self.scroll, above, below = viewport(lines, height, self.scroll)
-                if clipped:
+                # htop-style: the header (title + Models) and the footer (key hints)
+                # are pinned; ONLY the body scrolls, so the top and bottom never move.
+                # Spend one row on a position indicator while the body is scrolled.
+                avail = max(1, rows - len(header) - len(footer))
+                overflow = len(body) > avail
+                body_rows = max(1, (avail - 1) if overflow else avail)
+                visible, self.scroll, above, below = viewport(body, body_rows, self.scroll)
+                if overflow:
                     pos = ("  ·  %d above" % above) if above else ""
-                    more = ("  ·  %d below - j/space to scroll" % below) if below else ""
+                    more = ("  ·  %d below - ↑/↓ or wheel" % below) if below else ""
                     visible.append(p.paint("  lines %d-%d of %d%s%s"
                                            % (self.scroll + 1, self.scroll + len(visible),
-                                              len(lines), pos, more), p.grey))
+                                              len(body), pos, more), p.grey))
                 # clear + home, single write: no flicker. Deliberately no trailing
                 # newline: when the frame fills the screen exactly, that newline
                 # scrolls by one row and every later row lands in the wrong place.
-                sys.stdout.write("\033[H\033[2J" + "\n".join(visible))
+                sys.stdout.write("\033[H\033[2J" + "\n".join(header + visible + footer))
                 sys.stdout.flush()
                 drawn += 1
                 if self.args.frames and drawn >= self.args.frames:
                     break
                 deadline = t0 + self.args.interval
-                while True:            # scroll · p pause · r reset · q quit
+                while True:            # scroll · pause · reset · focus · quit
                     k = self._readkey_seq()
-                    if k in ("q", "Q"):
+                    mo = parse_mouse(k) if mouse_on else None
+                    if mo:
+                        delta = scroll_delta_mouse(mo[0])
+                        if delta:
+                            self.scroll = max(0, self.scroll + delta)
+                    elif k in ("q", "Q"):
                         raise KeyboardInterrupt
-                    if k in ("p", "P"):
+                    elif k in ("p", "P"):
                         self.paused = not self.paused
-                    if k in ("r", "R"):
+                    elif k in ("r", "R"):
                         for dq in self.hist.values():
                             dq.clear()
                         for dq in self.hist_pm.values():
                             dq.clear()
                         self.events.clear()
-                    if k in ("m", "M") and len(self.resident_ids) > 1:
+                    elif k in ("m", "M") and len(self.resident_ids) > 1:
                         # cycle the detail panels: model 0, model 1, ..., back to all
                         self.focus = 0 if self.focus is None else self.focus + 1
                         if self.focus >= len(self.resident_ids):
                             self.focus = None
-                    move = scroll_delta(k, max(1, rows - 2))
-                    if move == "top":
-                        self.scroll = 0
-                    elif move == "bottom":
-                        self.scroll = len(lines)
-                    elif move:
-                        self.scroll += move
+                    else:
+                        move = scroll_delta(k, max(1, body_rows - 1))
+                        if move == "top":
+                            self.scroll = 0
+                        elif move == "bottom":
+                            self.scroll = len(body)
+                        elif move:
+                            self.scroll += move
                     if time.monotonic() >= deadline:
                         break
                     time.sleep(0.02)
@@ -1328,6 +1366,8 @@ class App:
                     termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self._oldterm)
                 except Exception:
                     pass
+            if mouse_on:
+                sys.stdout.write("\033[?1000l\033[?1006l")   # stop reporting the mouse
             sys.stdout.write("\033[?25h\033[0m\n")
             sys.stdout.flush()
         return 0
@@ -1410,6 +1450,33 @@ def scroll_delta(key, page):
     return None
 
 
+def parse_mouse(seq):
+    """(kind, x, y) for an SGR (1006) mouse report, or None if it is not one.
+
+    kind is one of wheelup / wheeldown / wheelleft / wheelright, or press /
+    release / drag / move for buttons. Only what the dashboard acts on is decoded;
+    anything else is reported so the caller can ignore it. A pure function, so the
+    encoding (which is easy to get subtly wrong) is unit-testable without a terminal.
+    """
+    if not seq or not seq.startswith("\033[<"):
+        return None
+    m = re.match(r"^\033\[<(\d+);(\d+);(\d+)([Mm])$", seq)
+    if not m:
+        return None
+    code, x, y, final = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+    low = code & 0b11
+    if code & 0b01000000:                    # buttons 4-7: the wheel / extra buttons
+        return (("wheelup", "wheeldown", "wheelleft", "wheelright")[low], x, y)
+    if code & 0b00100000:                    # motion flag
+        return (("drag" if code & 0b1 else "move"), x, y)
+    return (("press" if final == "M" else "release"), x, y)
+
+
+def scroll_delta_mouse(kind):
+    """Rows a mouse-wheel event scrolls (up is negative), or None for other events."""
+    return {"wheelup": -3, "wheeldown": 3}.get(kind)
+
+
 # --------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------
@@ -1451,6 +1518,8 @@ notes:
     p.add_argument("--json", action="store_true", help="with --once, emit JSON")
     p.add_argument("--raw", action="store_true", help="dump raw Prometheus metrics and exit")
     p.add_argument("--force", action="store_true", help="stream even when stdout is not a TTY")
+    p.add_argument("--no-mouse", dest="mouse", action="store_false", default=True,
+                   help="disable mouse-wheel scrolling (frees click-drag for text selection)")
     p.add_argument("--frames", type=int, default=0,
                    help="render N frames then exit (for tests/screenshots; 0 = run until Ctrl+C)")
     p.add_argument("--unit", default=os.environ.get("LLAMACPP_TOP_UNIT", "llama-server"),

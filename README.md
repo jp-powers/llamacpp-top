@@ -34,9 +34,10 @@ terminal.
 - **Hints** — short, actionable nudges (acceptance near the break-even point, memory close
   to the ceiling, a slot near its context limit, requests queued)
 - **Keyboard** — `p` pause, `r` reset history, `q` quit, and scrolling (below)
-- **Fits a small terminal** — the dashboard is usually taller than the window, so it
-  anchors at the **top** (like `htop`) and spends one row on a position indicator rather
-  than letting the screen scroll off to the bottom
+- **Fits a small terminal, htop-style** — the title bar and the `Models` summary are
+  **pinned** at the top and the key hints at the bottom; only the body scrolls, so the
+  frame never leaves you stranded. Scroll with `↑`/`↓`, the **mouse wheel**, `space`/`b`
+  or `g`/`G`, and a `lines N-M of T` indicator shows where you are
 - **Scriptable** — `--once`, `--json`, `--raw`, `--frames`
 
 ## Why another one
@@ -142,24 +143,27 @@ llamacpp-top --key-file /etc/llama/api-key
 | `--unit NAME` | systemd unit to tail for the log panel (default `llama-server`) |
 | `--log-lines N` | log lines to show (default 6) |
 | `--no-log` | hide the log panel |
+| `--no-mouse` | disable mouse-wheel scrolling (keeps click-drag for text selection) |
 | `--no-color` | plain output (also honours `NO_COLOR`) |
 
 While running: **`p`** pause/resume, **`r`** reset history, **`m`** focus the next resident
-model (when more than one is loaded), **`q`** quit (Ctrl+C also works).
+model (when more than one is loaded), **`q`** quit (Ctrl+C also works). The **mouse wheel**
+scrolls; pass `--no-mouse` to disable that and keep click-drag for text selection.
 
-Scrolling — the dashboard is taller than most terminal windows:
+Scrolling — the dashboard is taller than most terminal windows. The **header** (title bar
++ `Models` summary) and the **footer** (key hints) stay pinned, and only the body scrolls,
+the way htop keeps its meters in place:
 
 | key | |
 |---|---|
-| `j` / `↓`, `k` / `↑` | scroll one row |
+| `↓` / `j`, `↑` / `k` | scroll one row |
+| wheel down / up | scroll three rows |
 | `space` / `PgDn`, `b` / `PgUp` | scroll a page |
 | `g`, `G` | top, bottom |
 
-It shows the top by default and adds a `lines N-M of T` row while there is more to
-see — so on a short terminal you read it from the top down instead of being dumped at
-the bottom of the frame. The frame is also never drawn wider than the terminal: an
-over-wide frame wraps, and every wrapped line costs an extra row, which would make a
-short terminal worse.
+A `lines N-M of T` row appears while there is more of the body to see. The frame is also
+never drawn wider than the terminal: an over-wide frame wraps, and every wrapped line
+costs an extra row, which would make a short terminal worse.
 
 When stdout is not a terminal the live view refuses to run — use `--once` (or
 `--force`). This keeps it safe in cron and pipes.

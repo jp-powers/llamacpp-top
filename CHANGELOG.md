@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.1
+
+### Fixed
+- **Arrow keys (and PageUp / PageDown) never scrolled.** `_readkey` read through
+  Python's buffered `sys.stdin`, whose first `read(1)` slurps a whole escape sequence
+  into the buffer; the following `select()` on the fd then reports "not readable" while
+  the rest sits in the buffer, so `\033[A` arrived as a lone ESC plus phantom presses.
+  Only single-byte keys (`j` / `k` / `G`) ever worked. Keys are now read with `os.read`
+  on the **raw fd**, so `select` and the read agree — which is also what makes mouse
+  reports possible.
+
+### Added
+- **Mouse-wheel scrolling** — the loop enables `\033[?1000h` + SGR `\033[?1006h` and
+  scrolls three rows per notch. `--no-mouse` disables it, leaving click-drag free for
+  text selection.
+- **An htop-style fixed frame.** The header (title bar + the `Models` summary) and the
+  footer (key hints + position indicator) are now **pinned**; only the body scrolls, so
+  the top and bottom of the frame never move. `↑`/`↓` scroll a row, `space` / `b` a page,
+  `g` / `G` to the ends, and the wheel scrolls three rows.
+
 ## 0.3.0
 
 ### Added
