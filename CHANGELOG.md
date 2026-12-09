@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+- **Several resident models at once (`--models-max N`).** A router can keep more than
+  one model loaded, and each has its **own** slot set. The dashboard previously
+  collected data for `loaded[0]` only, so on a two-model box the second model and all
+  of its context slots were simply invisible — even though `/v1/models` reported both
+  as `loaded` and `/slots?model=<id>` returned each model's own slots. It now:
+  - collects `/metrics?model=` and `/slots?model=` for **every** resident model
+    (and still for **no** unloaded one, because naming an idle model orders a load);
+  - renders a **`Models` panel** — one row per resident model with its slot shape
+    (`2 x 524,288`), how many slots are busy, its live rate and its spec-decoding
+    state, plus the unloaded presets folded into a single dim line;
+  - draws a **Slots panel per resident model** (titled `Slots - <id>`) plus
+    per-model `Throughput` and `Speculative decoding` panels, so each model's
+    context slots and rates are shown separately;
+  - computes throughput, prompt-cache reuse and spec acceptance **per model**, and
+    tags hints with the model id when more than one is resident.
+- **`--model <id>`** watches a single model (also `$LLAMACPP_TOP_MODEL`). It refuses
+  an id that is not already resident rather than loading it, so it can never evict a
+  running model.
+- **`m`** cycles the detail panels through the resident models (all → one → next →
+  all), for a compact view when two models share the frame.
+
+### Changed
+- `--json` now includes a `resident` array (one entry per model, each with its own
+  `scalars`/`slots`) and a `spec` map keyed by model id. The single-model keys
+  (`scalars`, `slots`, `active`) are kept, pointing at the first resident, so existing
+  scripts keep working.
+- Throughput sparklines are now per model, so a model's trend is not the box total.
+
 ## 0.2.3
 
 ### Fixed

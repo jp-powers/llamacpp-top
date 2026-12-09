@@ -11,14 +11,16 @@ server's own HTTP API and the host's sysfs/hwmon, and draws in your terminal.
 
 Why another one: llama-server in ROUTER mode requires ?model=<id> on /metrics and
 /slots, which most monitors get wrong (they see HTTP 400). This treats router mode as
-the primary case. It also shows speculative-decoding acceptance PER DRAFT POSITION
+the primary case -- including SEVERAL simultaneously resident models (--models-max N),
+each of which gets its own slot panel rather than only the first being drawn. It also
+shows speculative-decoding acceptance PER DRAFT POSITION
 (from spec_decode_num_accepted_tokens_per_pos_total), which is the number you tune
 --spec-draft-n-max with, and it never invents hardware readings it cannot get.
 
 Licence: MIT.
 """
 
-__version__ = "0.2.3"
+__version__ = "0.3.0"
 
 import argparse
 import glob
@@ -219,6 +221,15 @@ class Server:
     # --- convenience -----------------------------------------------------------------
     def loaded(self):
         return [m["id"] for m in self.models() if (m.get("status") or {}).get("value") == "loaded"]
+
+    def loaded_models(self):
+        """Every resident model, as full records.
+
+        A --models-max N router holds several models at once and each has its OWN
+        slots, so a monitor that only reports the first one hides the rest. This is
+        the multi-model counterpart to active_model().
+        """
+        return [m for m in self.models() if (m.get("status") or {}).get("value") == "loaded"]
 
     def active_model(self):
         """The model to report on: the loaded one, or None.
@@ -502,6 +513,7 @@ class Hardware:
 class App:
     def __init__(self, args):
         self.args = args
+        self.watch_model = getattr(args, "model", None)   # --model: pin to one resident model
         self.pal = Palette(args.color)
         if args.key_file and not os.path.exists(os.path.expanduser(args.key_file)):
             print("cannot read key file %s: no such file" % args.key_file, file=sys.stderr)
@@ -512,6 +524,9 @@ class App:
         self.hist = {"tps": deque(maxlen=args.history), "power": deque(maxlen=args.history),
                      "mem": deque(maxlen=args.history), "temp": deque(maxlen=args.history),
                      "busy": deque(maxlen=args.history)}
+        self.hist_pm = {}         # per-model sparkline history: {model_id: deque}
+        self.focus = None         # 'm' cycles the detail panels through resident models
+        self.resident_ids = []    # resident model ids as of the most recent poll
         self.events = deque(maxlen=6)
         self.prev = None          # previous counters for delta rates
         self.last_loaded = None
@@ -575,7 +590,7 @@ class App:
         out["models"] = ms
         out["loaded"] = loaded
         # Never fall back to ms[0]: in router mode naming a model forces a LOAD, so
-        # an idle model here would evict the resident one (see active_model()).
+        # an idle model here would evict a resident one (see active_model()).
         out["active"] = loaded[0] if loaded else None
 
         # load/unload events
@@ -587,40 +602,73 @@ class App:
                 self.events.appendleft((time.strftime("%H:%M:%S"), "unloaded", mid))
         self.last_loaded = cur
 
-        if out["active"]:
-            argv = ((out["active"].get("status") or {}).get("args")) or []
+        # Honour --model, but ONLY when that model is already resident. Naming an
+        # idle model through /metrics?model= orders a load, which would evict a
+        # resident one, so an unloaded --model is reported as an error, not loaded.
+        watch = loaded
+        if self.watch_model:
+            watch = [m for m in loaded if m["id"] == self.watch_model]
+            if not watch:
+                out["error"] = ("model %r is not resident (this monitor will not order "
+                                "a load)" % self.watch_model)
+                out["hint"] = "resident: %s" % (", ".join(m["id"] for m in loaded) or "none")
+                return out
 
-            def flag(name, default=None):
+        # A --models-max N router can hold SEVERAL models at once, each with its own
+        # slots. Collect per-model data for every resident model -- showing only the
+        # first is what made the second model (and its context slots) invisible.
+        residents = []
+        weights_total = 0
+        for m in watch:
+            mid = m["id"]
+            argv = ((m.get("status") or {}).get("args")) or []
+
+            def flag(name, default=None, argv=argv):
                 if name in argv:
                     i = argv.index(name)
                     if i + 1 < len(argv):
                         return argv[i + 1]
                 return default
 
-            out["cache_k"] = flag("--cache-type-k", "f16")
-            out["cache_v"] = flag("--cache-type-v", "f16")
-            out["ngl"] = flag("--n-gpu-layers")
-            out["weights_bytes"] = model_weights_bytes(flag("--model"))
-        if out["active"]:
-            mid = out["active"]["id"]
+            d = {"id": mid, "model": m, "scalars": {}, "series": {},
+                 "slots": None, "slot_decoded": {}, "metrics_error": None,
+                 "cache_k": flag("--cache-type-k", "f16"),
+                 "cache_v": flag("--cache-type-v", "f16"),
+                 "ngl": flag("--n-gpu-layers"),
+                 "weights_bytes": model_weights_bytes(flag("--model"))}
+            if d["weights_bytes"]:
+                weights_total += d["weights_bytes"]
             try:
-                txt = self.srv.metrics(mid)
-                out["scalars"], out["series"] = parse_prometheus(txt)
+                d["scalars"], d["series"] = parse_prometheus(self.srv.metrics(mid))
             except ServerError as e:
-                out["metrics_error"] = str(e)
-                out["scalars"], out["series"] = {}, {}
+                d["metrics_error"] = str(e)
             try:
-                out["slots"] = self.srv.slots(mid)
+                d["slots"] = self.srv.slots(mid)
             except ServerError:
-                out["slots"] = None
+                d["slots"] = None
             # The Prometheus counters only advance when a request COMPLETES, so they
             # freeze during an in-flight generation. The per-slot n_decoded counter
             # advances continuously, so that is what a live rate must be built from.
             dec = {}
-            for s in (out.get("slots") or []):
+            for s in (d.get("slots") or []):
                 if s.get("is_processing"):
                     dec[(s.get("id"), s.get("id_task"))] = slot_next_token(s).get("n_decoded") or 0
-            out["slot_decoded"] = dec
+            d["slot_decoded"] = dec
+            residents.append(d)
+
+        out["resident"] = residents
+        self.resident_ids = [m["id"] for m in residents]
+        out["weights_bytes"] = weights_total or None
+        # Single-model compatibility keys point at the first resident, so anything
+        # that still reads out["scalars"] / out["slots"] works on a one-model server.
+        if residents:
+            first = residents[0]
+            out["scalars"], out["series"] = first["scalars"], first["series"]
+            out["slots"], out["slot_decoded"] = first["slots"], first["slot_decoded"]
+            out["cache_k"], out["cache_v"] = first["cache_k"], first["cache_v"]
+            out["ngl"] = first["ngl"]
+            if first.get("metrics_error"):
+                out["metrics_error"] = first["metrics_error"]
 
         out["hw"] = self.hw.sample()
         out["uptime"] = time.monotonic() - self.start
@@ -632,53 +680,99 @@ class App:
         return out
 
     def rates(self, snap):
-        """Engine-reported rates over the interval, from counter deltas."""
-        sc = snap.get("scalars") or {}
+        """Engine-reported rates over the interval, computed PER resident model.
+
+        The Prometheus counters only advance when a request COMPLETES, so they freeze
+        mid-generation; the per-slot n_decoded counter advances continuously, so the
+        live rate is built from those. Each resident model has its own counters and its
+        own slots, so both are computed per model and then summed for the box total.
+        """
         r = {}
+        residents = snap.get("resident") or []
+        prev_by_id = {}
         if self.prev:
-            p = self.prev.get("scalars") or {}
-            dgen = sc.get("tokens_predicted_total", 0) - p.get("tokens_predicted_total", 0)
-            dgens = sc.get("tokens_predicted_seconds_total", 0) - p.get("tokens_predicted_seconds_total", 0)
-            dpp = sc.get("prompt_tokens_total", 0) - p.get("prompt_tokens_total", 0)
-            dpps = sc.get("prompt_seconds_total", 0) - p.get("prompt_seconds_total", 0)
-            ddraft = sc.get("spec_decode_num_draft_tokens_total", 0) - p.get("spec_decode_num_draft_tokens_total", 0)
-            dacc = sc.get("spec_decode_num_accepted_tokens_total", 0) - p.get("spec_decode_num_accepted_tokens_total", 0)
-            if dgens > 0:
-                r["gen_tps"] = dgen / dgens
-            if dpps > 0:
-                r["pp_tps"] = dpp / dpps
-            r["interval_drafts"] = ddraft
-            r["interval_accept"] = dacc
-            if ddraft > 0:
-                r["interval_accept_pct"] = 100.0 * dacc / ddraft
-            # live rate from slots (works mid-generation, unlike the counters above)
-            cur, prv = snap.get("slot_decoded") or {}, self.prev.get("slot_decoded") or {}
-            dt = snap.get("ts", 0) - self.prev.get("ts", 0)
-            if dt > 0:
+            for m in (self.prev.get("resident") or []):
+                prev_by_id[m["id"]] = m
+        dt = snap.get("ts", 0) - (self.prev.get("ts", 0) if self.prev else snap.get("ts", 0))
+        per = {}
+        for m in residents:
+            mid = m["id"]
+            p = prev_by_id.get(mid)
+            pm = {"gen_tps": None, "pp_tps": None, "interval_accept_pct": None,
+                  "interval_drafts": 0, "live_tps": None}
+            if p:
+                sc, ps = m.get("scalars") or {}, p.get("scalars") or {}
+
+                def delta(name, tgt=sc, src=ps):
+                    return tgt.get(name, 0) - src.get(name, 0)
+
+                dgen = delta("tokens_predicted_total")
+                dgens = delta("tokens_predicted_seconds_total")
+                dpp = delta("prompt_tokens_total")
+                dpps = delta("prompt_seconds_total")
+                ddraft = delta("spec_decode_num_draft_tokens_total")
+                dacc = delta("spec_decode_num_accepted_tokens_total")
+                if dgens > 0:
+                    pm["gen_tps"] = dgen / dgens
+                if dpps > 0:
+                    pm["pp_tps"] = dpp / dpps
+                pm["interval_drafts"], pm["interval_accept"] = ddraft, dacc
+                if ddraft > 0:
+                    pm["interval_accept_pct"] = 100.0 * dacc / ddraft
+            # live rate from THIS model's slot decode counters (works mid-generation)
+            cur = m.get("slot_decoded") or {}
+            prv = (p.get("slot_decoded") or {}) if p else {}
+            if dt > 0 and prv:
                 moved = sum(v - prv[k] for k, v in cur.items() if k in prv and v >= prv[k])
                 if moved > 0:
-                    r["live_tps"] = moved / dt
+                    pm["live_tps"] = moved / dt
+            per[mid] = pm
+        r["per_model"] = per
+        # Box total: the sum of every resident model's live decode rate.
+        live = sum(v["live_tps"] for v in per.values() if v.get("live_tps"))
+        if live:
+            r["live_tps"] = live
+        # Single-model compatibility keys (the first resident), so the existing
+        # one-model panels and hints keep working unchanged.
+        first = per.get(residents[0]["id"], {}) if residents else {}
+        r["gen_tps"] = first.get("gen_tps")
+        r["pp_tps"] = first.get("pp_tps")
+        r["interval_accept_pct"] = first.get("interval_accept_pct")
+        r["interval_drafts"] = first.get("interval_drafts", 0)
         self.prev = snap
         return r
 
     def push_history(self, snap, rates):
         h = snap.get("hw") or {}
+        # The box-wide tps sparkline is the SUM of every resident model's live rate.
         self.hist["tps"].append(rates.get("live_tps") or rates.get("gen_tps"))
         self.hist["power"].append(h.get("power"))
         self.hist["mem"].append(h.get("mem_used"))
         self.hist["temp"].append(h.get("temp"))
         busy = 0
-        for s in (snap.get("slots") or []):
-            if s.get("is_processing"):
-                busy += 1
+        # Per-model history, so each model's throughput panel shows ITS own trend
+        # rather than the box total.
+        rates_pm = rates.get("per_model") or {}
+        for m in (snap.get("resident") or []):
+            pm = rates_pm.get(m["id"]) or {}
+            self.hist_pm.setdefault(m["id"], deque(maxlen=self.args.history)).append(
+                pm.get("live_tps") or pm.get("gen_tps"))
+            for s in (m.get("slots") or []):
+                if s.get("is_processing"):
+                    busy += 1
         self.hist["busy"].append(busy)
 
     # --- derived figures --------------------------------------------------------------
     @staticmethod
-    def spec_breakdown(snap):
-        """Overall acceptance plus per-draft-position, from the per-pos counter series."""
-        sc = snap.get("scalars") or {}
-        series = snap.get("series") or {}
+    def spec_breakdown(scalars, series=None):
+        """Overall acceptance plus per-draft-position, from the per-pos counter series.
+
+        Takes the scalars and series of ONE model, so it works per resident model
+        instead of for a single snapshot. `series` defaults to {} so a scalars-only
+        call is also valid.
+        """
+        sc = scalars or {}
+        series = series or {}
         draft = sc.get("spec_decode_num_draft_tokens_total", 0)
         acc = sc.get("spec_decode_num_accepted_tokens_total", 0)
         drafts = sc.get("spec_decode_num_drafts_total", 0)
@@ -695,43 +789,66 @@ class App:
 
     @staticmethod
     def hints(snap, rates):
-        """Plain-language nudges — the zerollama idea, kept short and only when actionable."""
+        """Plain-language nudges — the zerollama idea, kept short and only when actionable.
+
+        Computed PER resident model (each has its own slots, spec acceptance and
+        counters). When more than one model is resident each nudge is prefixed with
+        the model id, so a hint is never ambiguous about which model it is about.
+        """
         h = []
-        sc = snap.get("scalars") or {}
         hw = snap.get("hw") or {}
-        spec = App.spec_breakdown(snap)
-        if spec["overall_pct"] is not None:
-            if spec["overall_pct"] < 55:
-                h.append(("warn", "draft acceptance %.0f%% is near the ~55%% break-even; "
-                                  "try --spec-draft-n-max 1" % spec["overall_pct"]))
-            elif spec["overall_pct"] > 90 and len(spec["per_pos"]) and spec["per_pos"][-1][1] and spec["per_pos"][-1][1] > 80:
-                h.append(("ok", "acceptance %.0f%% stays high at the deepest draft position "
-                                "(%s) - a deeper --spec-draft-n-max may pay"
-                          % (spec["overall_pct"],
-                             ", ".join("pos%d %.0f%%" % (p, v) for p, v in spec["per_pos"] if v is not None))))
+        residents = snap.get("resident") or []
+        multi = len(residents) > 1
+        rates_pm = rates.get("per_model") or {}
+
+        def tag(mid):
+            return ("%s: " % mid) if multi else ""
+
+        for m in residents:
+            mid = m["id"]
+            sc = m.get("scalars") or {}
+            spec = App.spec_breakdown(m.get("scalars") or {}, m.get("series") or {})
+            if spec["overall_pct"] is not None:
+                if spec["overall_pct"] < 55:
+                    h.append(("warn", tag(mid) + "draft acceptance %.0f%% is near the ~55%% break-even; "
+                                      "try --spec-draft-n-max 1" % spec["overall_pct"]))
+                elif spec["overall_pct"] > 90 and spec["per_pos"] and spec["per_pos"][-1][1] and spec["per_pos"][-1][1] > 80:
+                    h.append(("ok", tag(mid) + "acceptance %.0f%% stays high at the deepest draft "
+                                    "position (%s) - a deeper --spec-draft-n-max may pay"
+                              % (spec["overall_pct"],
+                                 ", ".join("pos%d %.0f%%" % (p, v) for p, v in spec["per_pos"] if v is not None))))
+            slot_hint = None
+            for s in (m.get("slots") or []):
+                ctx = s.get("n_ctx") or 0
+                used = slot_context_used(s)
+                if ctx and used > ctx:
+                    # Should be unreachable: the server truncates at n_ctx - 1 when
+                    # context shifting is off (verified). If it ever fires, the
+                    # accounting is wrong somewhere rather than the server overrunning.
+                    slot_hint = ("warn", tag(mid) + "slot %s reports %s tokens against a %s window - the "
+                                         "server should have truncated at %s; treat the numbers as suspect"
+                                 % (s.get("id"), human(used), human(ctx), human(ctx - 1)))
+                    break
+                if ctx and used / ctx > 0.9:
+                    slot_hint = ("warn", tag(mid) + "slot %s is at %.0f%% of its context"
+                                 % (s.get("id"), 100 * used / ctx))
+                    break
+            if slot_hint:
+                h.append(slot_hint)
+            if sc.get("requests_deferred", 0):
+                h.append(("warn", tag(mid) + "%d request(s) queued - all slots busy; raise --parallel "
+                                      "for more agents" % int(sc["requests_deferred"])))
+            pm = rates_pm.get(mid) or {}
+            if (pm.get("interval_accept_pct") is not None and pm["interval_accept_pct"] < 20
+                    and pm.get("interval_drafts", 0) > 50):
+                h.append(("warn", tag(mid) + "acceptance collapsed to %.0f%% this interval - the draft is "
+                                      "off-distribution for this workload" % pm["interval_accept_pct"]))
+
+        # Memory is a whole-BOX property, not a per-model one: it decides whether
+        # another resident model fits at all.
         if hw.get("mem_used") and hw.get("mem_total") and hw["mem_used"] / hw["mem_total"] > 0.9:
             h.append(("warn", "%s at %.0f%% - close to the ceiling; loading another model will evict"
                       % (hw.get("mem_label") or "memory", 100 * hw["mem_used"] / hw["mem_total"])))
-        for s in (snap.get("slots") or []):
-            ctx = s.get("n_ctx") or 0
-            used = slot_context_used(s)
-            if ctx and used > ctx:
-                # Should be unreachable: the server truncates at n_ctx - 1 when
-                # context shifting is off (verified). If it ever fires, the
-                # accounting is wrong somewhere rather than the server overrunning.
-                h.append(("warn", "slot %s reports %s tokens against a %s window - the server should have "
-                                  "truncated at %s; treat the numbers as suspect"
-                          % (s.get("id"), human(used), human(ctx), human(ctx - 1))))
-                break
-            if ctx and used / ctx > 0.9:
-                h.append(("warn", "slot %s is at %.0f%% of its context" % (s.get("id"), 100 * used / ctx)))
-                break
-        if sc.get("requests_deferred", 0):
-            h.append(("warn", "%d request(s) queued - all slots busy; raise --parallel for more agents"
-                      % int(sc["requests_deferred"])))
-        if rates.get("interval_accept_pct") is not None and rates["interval_accept_pct"] < 20 and rates.get("interval_drafts", 0) > 50:
-            h.append(("warn", "acceptance collapsed to %.0f%% this interval - the draft is off-distribution "
-                              "for this workload" % rates["interval_accept_pct"]))
         return h
 
     # --- rendering --------------------------------------------------------------------
@@ -792,133 +909,171 @@ class App:
         if stale:
             L.append(p.paint("  ! %s   (showing last good values)" % stale, p.bred))
 
-        # --- model line
-        if act:
-            st = (act.get("status") or {}).get("value", "?")
-            tags = ",".join(act.get("tags") or [])
-            ctx = act.get("context_length")
-            arch_raw = act.get("architecture")
-            if isinstance(arch_raw, dict):
-                mods = arch_raw.get("input_modalities") or []
-                arch = "in " + " ".join(str(m).upper() for m in mods) if mods else "?"
-            else:
-                arch = str(arch_raw or "?")
-            flags = []
-            args = (act.get("status") or {}).get("args") or []
-            if "--mmproj" in args:
-                flags.append(p.paint("VISION", p.magenta))
+        # --- resident models -------------------------------------------------------
+        # A --models-max N router can hold several models at once, each with its OWN
+        # slots. Show one row per resident model so both are visible at a glance; the
+        # unloaded presets are folded into a single dim line and are never named.
+        residents = snap.get("resident") or []
+        rates_pm = rates.get("per_model") or {}
+        multi = len(residents) > 1
+        mbody = []
+        for m in residents:
+            mod = m.get("model") or {}
+            args = (mod.get("status") or {}).get("args") or []
+            stype = "none"
             if "--spec-type" in args:
                 i = args.index("--spec-type")
                 stype = args[i + 1] if i + 1 < len(args) else "?"
-                if stype != "none":
-                    flags.append(p.paint("SPEC:" + stype.replace("draft-", ""), p.cyan))
-            L.append("  model   %s  %s  arch %s  ctx %s%s" % (
-                p.paint(act["id"], p.bgreen if st == "loaded" else p.yellow), p.paint("[" + st + "]", p.grey),
-                arch, human(ctx) if ctx else "?",
-                ("  " + " ".join(flags)) if flags else ""))
-        others = [m["id"] + " (" + ((m.get("status") or {}).get("value") or "?") + ")"
-                  for m in (snap.get("models") or []) if m not in loaded]
-        if others:
-            L.append(p.paint("  other   " + "  ".join(others)[:w - 12], p.grey))
-        L.append("")
-
-        # --- slots panel
-        slots = snap.get("slots") or []
-        sbody = []
-        if slots:
-            for s in slots:
-                used = slot_context_used(s)
-                ctx = s.get("n_ctx") or 1
-                frac = used / ctx
-                col = p.red if frac > 0.9 else (p.yellow if frac > 0.6 else p.bgreen)
-                if s.get("is_processing"):
-                    state = p.paint("BUSY", p.byellow)
-                    phase = (p.paint("prefill", p.blue) if slot_phase(s) == "prefill"
-                             else p.paint("gen    ", p.bgreen))
-                else:
-                    state = p.paint("idle", p.grey)
-                    phase = p.paint("       ", p.grey)
-                sbody.append("  slot %-2s %s %s %s %8s/%-9s" % (
-                    s.get("id"), state, phase, bar(frac, 14, p, col), human(used), human(ctx)))
-        else:
-            sbody.append(p.paint("  (no /slots data)", p.grey))
-        for s in slots:
-            pr = s.get("params")
-            if s.get("is_processing") and isinstance(pr, dict):
-                sbody.append(p.paint(
-                    "  slot %s sampling: temp %.2f  top_p %.2f  top_k %d  min_p %.2f  repeat %.2f  "
-                    "max %s  spec %s" % (
-                        s.get("id"), pr.get("temperature", 0) or 0, pr.get("top_p", 0) or 0,
-                        pr.get("top_k", 0) or 0, pr.get("min_p", 0) or 0,
-                        pr.get("repeat_penalty", 0) or 0, pr.get("max_tokens"),
-                        "on" if s.get("speculative") else "off"), p.grey))
-                break
-        sc_running = int(sc.get("requests_processing", 0))
-        sc_q = int(sc.get("requests_deferred", 0))
-        sbody.append("  %s running, %s queued" % (p.paint(str(sc_running), p.bgreen if sc_running else p.grey),
-                                                   p.paint(str(sc_q), p.byellow if sc_q else p.grey)))
-        L += self.panel("Slots", sbody, w, p.blue)
-        L.append("")
-
-        # --- throughput + spec decode
-        if sc:
-            pp = sc.get("prompt_tokens_total", 0)
-            pc = sc.get("prompt_tokens_cached_total", 0)
-            gen = sc.get("tokens_predicted_total", 0)
-            pps = pp / sc["prompt_seconds_total"] if sc.get("prompt_seconds_total") else 0
-            gps = gen / sc["tokens_predicted_seconds_total"] if sc.get("tokens_predicted_seconds_total") else 0
-            hit = 100.0 * pc / (pp + pc) if (pp + pc) else 0
-            tbody = [
-                "  prompt    %12s tok  @ %7.0f tok/s avg" % (human(pp), pps),
-                "  cache     %12s tok  %5.1f%% of prompt tokens served from cache" % (human(pc), hit),
-                "  generated %12s tok  @ %7.1f tok/s avg" % (human(gen), gps),
-                "  longest   %12s tok" % human(sc.get("n_tokens_max", 0)),
-            ]
-            sparkline = spark(list(self.hist["tps"]), width=min(40, w - 34))
-            if rates.get("live_tps") is not None:
-                tbody.append("  right now %12s      %s %s" % (
-                    p.paint("%.1f tok/s" % rates["live_tps"], p.bgreen), sparkline,
-                    p.paint("live, from slot decode counters", p.grey)))
-            elif sc.get("requests_processing", 0):
-                tbody.append("  right now %12s      %s %s" % (
-                    p.paint("generating", p.byellow), sparkline,
-                    p.paint("(rate appears after the first interval)", p.grey)))
-            elif rates.get("gen_tps") is not None:
-                tbody.append("  %s %s" % (sparkline,
-                    p.paint("last interval: %.1f tok/s (counters advance on completion only)"
-                            % rates["gen_tps"], p.grey)))
-            L += self.panel("Throughput", tbody, w, p.green)
-            L.append("")
-
-            spec = self.spec_breakdown(snap)
-            dbody = []
-            if spec["draft"]:
-                op = spec["overall_pct"]
-                col = p.bgreen if op and op > 70 else (p.yellow if op and op > 55 else p.bred)
-                dbody.append("  accepted  %s  %s/%s draft tokens  (%s steps)" % (
-                    p.paint("%5.1f%%" % op, col), human(spec["accepted"]), human(spec["draft"]), human(spec["steps"])))
-                if spec["steps"]:
-                    dbody.append("  rate      %s accepted tokens per draft round  (a draft of 2 can "
-                                 "yield at most 3)" % p.paint("%.2f" % (spec["accepted"] / spec["steps"]), p.bblue))
-                dbody.append(p.paint("  KV cache  K %s / V %s   (%s)" % (
-                    snap.get("cache_k"), snap.get("cache_v"),
-                    "quantised - cheaper, slightly lower quality" if "q8" in str(snap.get("cache_k")) + str(snap.get("cache_v"))
-                    else "full precision"), p.grey))
-                if spec["per_pos"]:
-                    parts = []
-                    for pos, pct in spec["per_pos"]:
-                        parts.append("pos%d %s" % (pos, ("%5.1f%%" % pct) if pct is not None else "  n/a"))
-                    dbody.append("  by draft position: " + "   ".join(parts))
-                    if len(spec["per_pos"]) > 1:
-                        drop = (spec["per_pos"][0][1] or 0) - (spec["per_pos"][-1][1] or 0)
-                        dbody.append(p.paint("  the last position is %.0f points below the first - that gap is "
-                                             "what a deeper draft has to earn back" % drop, p.grey))
+            sl = m.get("slots") or []
+            if sl:
+                ctx_txt = "%d x %s" % (len(sl), human(sl[0].get("n_ctx")))
+                busy = sum(1 for s in sl if s.get("is_processing"))
+                slot_txt = "%d/%d busy" % (busy, len(sl))
             else:
-                dbody.append(p.paint("  no speculation active on this model (spec-type = none)", p.grey))
-                dbody.append(p.paint("  for a model whose GGUF has MTP heads, spec-type = draft-mtp is "
-                                     "near-free speed", p.grey))
-            L += self.panel("Speculative decoding", dbody, w, p.cyan)
+                ctx_txt, slot_txt = "-", "-"
+            pm = rates_pm.get(m["id"]) or {}
+            gen = pm.get("live_tps")
+            if gen is None:
+                gen = pm.get("gen_tps")
+            gen_txt = ("%.1f t/s" % gen) if gen else "-"
+            spec = self.spec_breakdown(m.get("scalars") or {}, m.get("series") or {})
+            short = ("%s" % stype).replace("draft-", "")
+            if stype != "none" and spec.get("overall_pct") is not None:
+                spec_txt = "%s %d%%" % (short, round(spec["overall_pct"]))
+            elif stype != "none":
+                spec_txt = short
+            else:
+                spec_txt = "none"
+            flags = ""
+            if "--mmproj" in args:
+                flags = "  " + p.paint("VISION", p.magenta)
+            mbody.append("  %s %s %s  ctx %-13s %-9s %9s  spec %-9s%s" % (
+                p.paint("●", p.bgreen), p.paint("%-28s" % (m["id"][:28]), p.bold),
+                p.paint("[loaded]", p.grey), ctx_txt, slot_txt, gen_txt, spec_txt, flags))
+        others = [(mod.get("id"), (mod.get("status") or {}).get("value") or "?")
+                  for mod in (snap.get("models") or []) if mod not in (snap.get("loaded") or [])]
+        if others:
+            txt = "  ○ unloaded: " + ", ".join(mid for mid, _ in others)
+            mbody.append(p.paint(_vtrunc(txt, w - 4), p.grey) +
+                         p.paint("  (naming one would load it)", p.grey))
+        if not mbody:
+            mbody.append(p.paint("  (no models reported by the server)", p.grey))
+        L += self.panel("Models" + (" (%d resident)" % len(residents) if multi else ""), mbody, w, p.blue)
+        L.append("")
+
+        # --- per-model detail: slots, throughput, speculative decoding --------------
+        detail = residents
+        if self.focus is not None and residents:
+            detail = [residents[self.focus % len(residents)]]
+        for m in detail:
+            mid = m["id"]
+            tag = " - %s" % mid if multi else ""
+            pm = rates_pm.get(mid) or {}
+            msc = m.get("scalars") or {}
+
+            # slots -- each resident model has its OWN slot set
+            slots = m.get("slots") or []
+            sbody = []
+            if slots:
+                for s in slots:
+                    used = slot_context_used(s)
+                    ctx = s.get("n_ctx") or 1
+                    frac = used / ctx
+                    col = p.red if frac > 0.9 else (p.yellow if frac > 0.6 else p.bgreen)
+                    if s.get("is_processing"):
+                        state = p.paint("BUSY", p.byellow)
+                        phase = (p.paint("prefill", p.blue) if slot_phase(s) == "prefill"
+                                 else p.paint("gen    ", p.bgreen))
+                    else:
+                        state = p.paint("idle", p.grey)
+                        phase = p.paint("       ", p.grey)
+                    sbody.append("  slot %-2s %s %s %s %8s/%-9s" % (
+                        s.get("id"), state, phase, bar(frac, 14, p, col), human(used), human(ctx)))
+            else:
+                sbody.append(p.paint("  (no /slots data)", p.grey))
+            for s in slots:
+                pr = s.get("params")
+                if s.get("is_processing") and isinstance(pr, dict):
+                    sbody.append(p.paint(
+                        "  slot %s sampling: temp %.2f  top_p %.2f  top_k %d  min_p %.2f  repeat %.2f  "
+                        "max %s  spec %s" % (
+                            s.get("id"), pr.get("temperature", 0) or 0, pr.get("top_p", 0) or 0,
+                            pr.get("top_k", 0) or 0, pr.get("min_p", 0) or 0,
+                            pr.get("repeat_penalty", 0) or 0, pr.get("max_tokens"),
+                            "on" if s.get("speculative") else "off"), p.grey))
+                    break
+            if slots:
+                run = int(msc.get("requests_processing", 0))
+                q = int(msc.get("requests_deferred", 0))
+                sbody.append("  %s running, %s queued" % (
+                    p.paint(str(run), p.bgreen if run else p.grey),
+                    p.paint(str(q), p.byellow if q else p.grey)))
+            L += self.panel("Slots" + tag, sbody, w, p.blue)
             L.append("")
+
+            # throughput + speculative decoding -- per model
+            if msc or m.get("metrics_error"):
+                if m.get("metrics_error"):
+                    tbody = [p.paint("  metrics unavailable: %s" % m["metrics_error"], p.bred)]
+                    gps = pps = 0.0
+                else:
+                    ppt = msc.get("prompt_tokens_total", 0)
+                    pc = msc.get("prompt_tokens_cached_total", 0)
+                    gen = msc.get("tokens_predicted_total", 0)
+                    pps = ppt / msc["prompt_seconds_total"] if msc.get("prompt_seconds_total") else 0
+                    gps = gen / msc["tokens_predicted_seconds_total"] if msc.get("tokens_predicted_seconds_total") else 0
+                    hit = 100.0 * pc / (ppt + pc) if (ppt + pc) else 0
+                    tbody = [
+                        "  prompt    %12s tok  @ %7.0f tok/s avg" % (human(ppt), pps),
+                        "  cache     %12s tok  %5.1f%% of prompt tokens served from cache" % (human(pc), hit),
+                        "  generated %12s tok  @ %7.1f tok/s avg" % (human(gen), gps),
+                        "  longest   %12s tok" % human(msc.get("n_tokens_max", 0)),
+                    ]
+                sparkline = spark(list(self.hist_pm.get(mid, [])), width=min(40, w - 34))
+                if pm.get("live_tps") is not None:
+                    tbody.append("  right now %12s      %s %s" % (
+                        p.paint("%.1f tok/s" % pm["live_tps"], p.bgreen), sparkline,
+                        p.paint("live, from slot decode counters", p.grey)))
+                elif msc.get("requests_processing", 0):
+                    tbody.append("  right now %12s      %s %s" % (
+                        p.paint("generating", p.byellow), sparkline,
+                        p.paint("(rate appears after the first interval)", p.grey)))
+                elif pm.get("gen_tps") is not None:
+                    tbody.append("  %s %s" % (sparkline,
+                        p.paint("last interval: %.1f tok/s (counters advance on completion only)"
+                                % pm["gen_tps"], p.grey)))
+                L += self.panel("Throughput" + tag, tbody, w, p.green)
+                L.append("")
+
+                spec = self.spec_breakdown(m.get("scalars") or {}, m.get("series") or {})
+                dbody = []
+                if spec["draft"]:
+                    op = spec["overall_pct"]
+                    col = p.bgreen if op and op > 70 else (p.yellow if op and op > 55 else p.bred)
+                    dbody.append("  accepted  %s  %s/%s draft tokens  (%s steps)" % (
+                        p.paint("%5.1f%%" % op, col), human(spec["accepted"]), human(spec["draft"]), human(spec["steps"])))
+                    if spec["steps"]:
+                        dbody.append("  rate      %s accepted tokens per draft round  (a draft of 2 can "
+                                     "yield at most 3)" % p.paint("%.2f" % (spec["accepted"] / spec["steps"]), p.bblue))
+                    dbody.append(p.paint("  KV cache  K %s / V %s   (%s)" % (
+                        m.get("cache_k"), m.get("cache_v"),
+                        "quantised - cheaper, slightly lower quality" if "q8" in str(m.get("cache_k")) + str(m.get("cache_v"))
+                        else "full precision"), p.grey))
+                    if spec["per_pos"]:
+                        parts = []
+                        for pos, pct in spec["per_pos"]:
+                            parts.append("pos%d %s" % (pos, ("%5.1f%%" % pct) if pct is not None else "  n/a"))
+                        dbody.append("  by draft position: " + "   ".join(parts))
+                        if len(spec["per_pos"]) > 1:
+                            drop = (spec["per_pos"][0][1] or 0) - (spec["per_pos"][-1][1] or 0)
+                            dbody.append(p.paint("  the last position is %.0f points below the first - that gap is "
+                                                 "what a deeper draft has to earn back" % drop, p.grey))
+                else:
+                    dbody.append(p.paint("  no speculation active on this model (spec-type = none)", p.grey))
+                    dbody.append(p.paint("  for a model whose GGUF has MTP heads, spec-type = draft-mtp is "
+                                         "near-free speed", p.grey))
+                L += self.panel("Speculative decoding" + tag, dbody, w, p.cyan)
+                L.append("")
 
         # --- hardware
         hbody = []
@@ -1010,9 +1165,14 @@ class App:
             L.append(p.paint("  one-shot snapshot (--once)  ·  %s"
                              % ("colour on" if p.on else "colour off"), p.grey))
         else:
+            focus_txt = ""
+            if len(self.resident_ids) > 1:
+                focus_txt = "  ·  m focus%s" % (
+                    " (%s)" % self.resident_ids[self.focus % len(self.resident_ids)]
+                    if self.focus is not None else "")
             L.append(p.paint("  j/k scroll  ·  space/b page  ·  g/G top/bottom  ·  p pause  ·  "
-                             "r reset  ·  q quit  ·  refresh %gs  ·  %s%s" % (
-                self.args.interval, "colour on" if p.on else "colour off",
+                             "r reset%s  ·  q quit  ·  refresh %gs  ·  %s%s" % (
+                focus_txt, self.args.interval, "colour on" if p.on else "colour off",
                 ("  ·  key from %s" % self.key_source) if self.key_source else ""), p.grey))
         return L
 
@@ -1070,9 +1230,12 @@ class App:
             rates = self.rates(snap)
             self.push_history(snap, rates)
             if self.args.json:
-                out = {k: v for k, v in snap.items() if k not in ("series",)}
+                out = {k: v for k, v in snap.items() if k != "series"}
+                out["resident"] = [{k: v for k, v in m.items() if k != "series"}
+                                   for m in (snap.get("resident") or [])]
                 out["rates"] = rates
-                out["spec"] = self.spec_breakdown(snap)
+                out["spec"] = {m["id"]: self.spec_breakdown(m.get("scalars") or {}, m.get("series") or {})
+                               for m in (snap.get("resident") or [])}
                 print(json.dumps(out, default=str, indent=2))
             else:
                 print(self.render(snap, rates))
@@ -1139,7 +1302,14 @@ class App:
                     if k in ("r", "R"):
                         for dq in self.hist.values():
                             dq.clear()
+                        for dq in self.hist_pm.values():
+                            dq.clear()
                         self.events.clear()
+                    if k in ("m", "M") and len(self.resident_ids) > 1:
+                        # cycle the detail panels: model 0, model 1, ..., back to all
+                        self.focus = 0 if self.focus is None else self.focus + 1
+                        if self.focus >= len(self.resident_ids):
+                            self.focus = None
                     move = scroll_delta(k, max(1, rows - 2))
                     if move == "top":
                         self.scroll = 0
@@ -1270,6 +1440,9 @@ notes:
                    help="API key (default: none; env LLAMACPP_TOP_KEY)")
     p.add_argument("--key-file", default=os.environ.get("LLAMACPP_TOP_KEY_FILE"),
                    help="file containing the API key (first whitespace-separated token)")
+    p.add_argument("--model", default=os.environ.get("LLAMACPP_TOP_MODEL"),
+                   help="watch only this model id; it must ALREADY be resident, because naming "
+                        "an idle model would load it (default: show every resident model)")
     p.add_argument("-i", "--interval", type=float, default=2.0, help="refresh seconds (default 2)")
     p.add_argument("-n", "--history", type=int, default=60, help="sparkline history points (default 60)")
     p.add_argument("-W", "--width", type=int, default=None, help="force output width")

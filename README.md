@@ -16,6 +16,9 @@ terminal.
 
 ## Features
 
+- **Several resident models** — when the router holds more than one model at once
+  (`--models-max N`), a `Models` overview plus **one Slots panel per model**, each with
+  its own context fill, throughput and spec-decoding state; `--model <id>` (or `m`) focuses one
 - **Slots** — per-slot context fill, and the **phase** (idle / prefill / generating), plus the
   sampling parameters actually in force and whether speculation is on for that request
 - **Throughput** — prompt and generation averages, prompt-cache reuse, longest sequence,
@@ -44,6 +47,13 @@ then require a `?model=<id>` parameter and return
 `400 model name is missing from the request` without it. Most monitors assume a
 single-model server and therefore show errors or nothing on a router. This tool always
 supplies the model, and falls back to the no-parameter form for single-model servers.
+
+**More than one model at once.** A router started with `--models-max 2` (or more) keeps
+several models resident simultaneously, and **each has its own slot set** — so a monitor
+that reports only the first loaded model hides the rest, including all of their context
+slots. This tool collects `/metrics?model=` and `/slots?model=` for *every* resident
+model and draws a slot panel per model. It still never names an unloaded model, because
+in router mode naming one orders a load that would evict a resident model.
 
 **Speculative-decoding acceptance per draft position.** llama.cpp exposes
 `spec_decode_num_accepted_tokens_per_pos_total{position="N"}`, and almost nothing
@@ -122,6 +132,7 @@ llamacpp-top --key-file /etc/llama/api-key
 |---|---|
 | `--host`, `--port` | where the server is (env `LLAMACPP_TOP_HOST`, `LLAMACPP_TOP_PORT`) |
 | `--key`, `--key-file` | bearer token (env `LLAMACPP_TOP_KEY`, `LLAMACPP_TOP_KEY_FILE`) |
+| `--model` | watch one model id; it must already be resident (env `LLAMACPP_TOP_MODEL`) |
 | `-i`, `--interval` | refresh seconds (default 2) |
 | `-n`, `--history` | sparkline history points (default 60) |
 | `-W`, `--width` | force output width |
@@ -133,7 +144,8 @@ llamacpp-top --key-file /etc/llama/api-key
 | `--no-log` | hide the log panel |
 | `--no-color` | plain output (also honours `NO_COLOR`) |
 
-While running: **`p`** pause/resume, **`r`** reset history, **`q`** quit (Ctrl+C also works).
+While running: **`p`** pause/resume, **`r`** reset history, **`m`** focus the next resident
+model (when more than one is loaded), **`q`** quit (Ctrl+C also works).
 
 Scrolling — the dashboard is taller than most terminal windows:
 
@@ -200,7 +212,7 @@ No server and no network needed — the pure helpers carry the logic that fails 
 when it is wrong:
 
 ```sh
-python -m unittest discover -s tests -v      # 39 tests
+python -m unittest discover -s tests -v      # 82 tests
 ```
 
 CI runs them on Linux (3.11, 3.13) and macOS (3.12) — and on **3.8**, the declared

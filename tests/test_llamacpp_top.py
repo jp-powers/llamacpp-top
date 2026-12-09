@@ -496,5 +496,156 @@ class TestSmallTerminals(unittest.TestCase):
             self.assertIsNone(lt.scroll_delta(k, 10))
 
 
+class TestMultiModel(unittest.TestCase):
+    """A router can hold SEVERAL models at once (--models-max N), each with its OWN
+    slots. Reporting only the first one hid the second model and all of its slots,
+    which is exactly what a two-model box looked like. These tests pin the
+    multi-model collection, the per-model rates, and the fact that each resident
+    model is queried (and no unloaded model ever is).
+    """
+
+    MODELS = [
+        {"id": "small", "status": {"value": "loaded",
+                                   "args": ["--ctx-size", "524288", "--parallel", "2"]}},
+        {"id": "big", "status": {"value": "loaded",
+                                 "args": ["--ctx-size", "1048576", "--parallel", "2",
+                                          "--spec-type", "draft-mtp"]}},
+        {"id": "idle", "status": {"value": "unloaded"}},
+    ]
+    SLOTS = {
+        "small": [{"id": 0, "n_ctx": 262144, "n_prompt_tokens": 100, "is_processing": False,
+                   "next_token": []}],
+        "big": [{"id": 0, "n_ctx": 524288, "n_prompt_tokens": 200, "is_processing": True,
+                 "next_token": [{"n_decoded": 5}]}],
+    }
+    METRICS = {
+        "small": "llamacpp:tokens_predicted_total 10\nllamacpp:tokens_predicted_seconds_total 1\n",
+        "big": ("llamacpp:spec_decode_num_draft_tokens_total 100\n"
+                "llamacpp:spec_decode_num_accepted_tokens_total 80\n"
+                "llamacpp:spec_decode_num_drafts_total 50\n"),
+    }
+
+    class Fake:
+        def __init__(self, models, slots, metrics):
+            self._m, self._s, self._x = models, slots, metrics
+            self.named = []
+
+        def models(self):
+            return self._m
+
+        def metrics(self, model=None):
+            self.named.append(("metrics", model))
+            return self._x.get(model, "")
+
+        def slots(self, model=None):
+            self.named.append(("slots", model))
+            return self._s.get(model, [])
+
+    def _app(self, *extra):
+        app = make_app("--no-log", *extra)
+        app.srv = self.Fake(self.MODELS, self.SLOTS, self.METRICS)
+        return app
+
+    def test_both_resident_models_are_collected(self):
+        out = self._app().poll()
+        self.assertEqual([m["id"] for m in out["resident"]], ["small", "big"])
+
+    def test_each_resident_model_has_its_own_slots(self):
+        out = self._app().poll()
+        by_id = {m["id"]: m for m in out["resident"]}
+        self.assertEqual(by_id["small"]["slots"][0]["n_ctx"], 262144)
+        self.assertEqual(by_id["big"]["slots"][0]["n_ctx"], 524288)
+
+    def test_every_resident_model_is_queried_and_no_unloaded_one_is(self):
+        """Naming an idle model orders a LOAD, so 'idle' must never be asked for."""
+        app = self._app()
+        app.poll()
+        named = set(app.srv.named)
+        self.assertIn(("metrics", "small"), named)
+        self.assertIn(("slots", "small"), named)
+        self.assertIn(("metrics", "big"), named)
+        self.assertIn(("slots", "big"), named)
+        self.assertEqual([m for _, m in named if m == "idle"], [])
+
+    def test_single_model_compat_keys_point_at_the_first_resident(self):
+        out = self._app().poll()
+        self.assertEqual(out["active"]["id"], "small")
+        self.assertEqual(out["slots"][0]["n_ctx"], 262144)   # the first resident's slots
+
+    def test_rates_are_computed_per_model(self):
+        app = self._app()
+        app.rates(app.poll())            # prime self.prev
+        out = app.poll()
+        app.prev["resident"][1]["scalars"]["tokens_predicted_total"] = 5   # big advanced
+        r = app.rates(out)
+        self.assertIn("small", r["per_model"])
+        self.assertIn("big", r["per_model"])
+
+    def test_loaded_models_lists_every_resident(self):
+        srv = lt.Server("127.0.0.1", 9, None)
+        srv.models = lambda: self.MODELS
+        self.assertEqual([m["id"] for m in srv.loaded_models()], ["small", "big"])
+
+    def test_render_names_every_resident_model_and_its_slots(self):
+        app = self._app()
+        out = app.poll()
+        text = app.render(out, app.rates(out))
+        self.assertIn("Models (2 resident)", text)
+        self.assertIn("small", text)
+        self.assertIn("big", text)
+        # One Slots panel PER resident model, tagged with the model id.
+        self.assertIn("Slots - small", text)
+        self.assertIn("Slots - big", text)
+        # ...and the unloaded preset is shown but never drawn a panel.
+        self.assertNotIn("Slots - idle", text)
+
+    def test_a_single_resident_model_keeps_the_plain_titles(self):
+        app = self._app("--model", "small")
+        out = app.poll()
+        text = app.render(out, app.rates(out))
+        self.assertIn("Slots", text)
+        self.assertNotIn("Slots - small", text)      # no tag when only one model
+        self.assertNotIn("Models (2 resident)", text)
+
+    def test_unloaded_model_filter_refuses_instead_of_loading(self):
+        app = self._app("--model", "idle")
+        out = app.poll()
+        self.assertIn("not resident", out["error"])
+        self.assertEqual([m for _, m in app.srv.named if m], [],
+                         "an unloaded --model must not be named to metrics/slots")
+
+    def test_hints_are_tagged_with_the_model_they_are_about(self):
+        out = self._app().poll()
+        # force big's slot over 90% of its window
+        for m in out["resident"]:
+            if m["id"] == "big":
+                m["slots"][0]["n_prompt_tokens"] = int(0.95 * m["slots"][0]["n_ctx"])
+        hints = lt.App.hints(out, {"per_model": {}})
+        joined = " ".join(msg for _, msg in hints)
+        self.assertIn("big: ", joined)
+        self.assertNotIn("small: ", joined)
+
+
+class TestSpecBreakdownTakesOneModel(unittest.TestCase):
+    """spec_breakdown now takes scalars+series of ONE model, so it works per model."""
+
+    def test_with_scalars_and_series(self):
+        scalars = {"spec_decode_num_draft_tokens_total": 100,
+                   "spec_decode_num_accepted_tokens_total": 80,
+                   "spec_decode_num_drafts_total": 50}
+        series = {("spec_decode_num_accepted_tokens_per_pos_total",
+                   frozenset({("position", "0")})): 40}
+        spec = lt.App.spec_breakdown(scalars, series)
+        self.assertEqual(spec["overall_pct"], 80.0)
+        self.assertEqual(spec["per_pos"], [(0, 80.0)])
+
+    def test_scalars_only_is_valid(self):
+        spec = lt.App.spec_breakdown({"spec_decode_num_draft_tokens_total": 0})
+        self.assertIsNone(spec["overall_pct"])
+
+    def test_empty_is_none_not_an_exception(self):
+        self.assertIsNone(lt.App.spec_breakdown({}, {})["overall_pct"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
