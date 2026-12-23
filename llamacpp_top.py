@@ -15,7 +15,9 @@ the primary case -- including SEVERAL simultaneously resident models (--models-m
 each of which gets its own slot panel rather than only the first being drawn. It also
 shows speculative-decoding acceptance PER DRAFT POSITION
 (from spec_decode_num_accepted_tokens_per_pos_total), which is the number you tune
---spec-draft-n-max with, and it never invents hardware readings it cannot get.
+--spec-draft-n-max with, and it reports the draft depth actually in force (read from
+each child's own argv, so the ceiling it prints cannot go stale when the setting
+changes), and it never invents hardware readings it cannot get.
 
 Licence: MIT.
 """
