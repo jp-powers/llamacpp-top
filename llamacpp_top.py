@@ -20,7 +20,7 @@ shows speculative-decoding acceptance PER DRAFT POSITION
 Licence: MIT.
 """
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 
 import argparse
 import glob
@@ -80,6 +80,16 @@ def human(n):
         return "{:,}".format(int(n))
     except Exception:
         return str(n)
+
+
+def arg_int(value):
+    """An argv value as an int, or None. argv elements are always strings, a flag can be
+    absent, and a malformed value should not crash a monitor, so both the cast and the
+    miss are handled."""
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
 
 
 def gib(b, width=6):
@@ -635,6 +645,7 @@ class App:
                  "cache_k": flag("--cache-type-k", "f16"),
                  "cache_v": flag("--cache-type-v", "f16"),
                  "ngl": flag("--n-gpu-layers"),
+                 "spec_draft_n_max": arg_int(flag("--spec-draft-n-max")),
                  "weights_bytes": model_weights_bytes(flag("--model"))}
             if d["weights_bytes"]:
                 weights_total += d["weights_bytes"]
@@ -764,12 +775,19 @@ class App:
 
     # --- derived figures --------------------------------------------------------------
     @staticmethod
-    def spec_breakdown(scalars, series=None):
+    def spec_breakdown(scalars, series=None, draft_depth=None):
         """Overall acceptance plus per-draft-position, from the per-pos counter series.
 
         Takes the scalars and series of ONE model, so it works per resident model
         instead of for a single snapshot. `series` defaults to {} so a scalars-only
         call is also valid.
+
+        `draft_depth` is that model's own --spec-draft-n-max, so the ceiling the UI
+        prints is the depth actually in force rather than a remembered constant. The
+        server exposes it on neither /props nor /metrics, but the router publishes each
+        child's argv under status.args on /v1/models, which is where the caller reads it
+        from. Passing None means "not reported": the caller then omits the ceiling
+        instead of asserting a depth that may be wrong.
         """
         sc = scalars or {}
         series = series or {}
@@ -785,6 +803,8 @@ class App:
         per_pos.sort()
         return {"draft": draft, "accepted": acc, "steps": drafts,
                 "overall_pct": (100.0 * acc / draft) if draft else None,
+                "draft_depth": draft_depth,
+                "ceiling": (draft_depth + 1) if draft_depth else None,
                 "per_pos": [(p, (100.0 * v / drafts) if drafts else None) for p, v in per_pos]}
 
     @staticmethod
@@ -807,7 +827,7 @@ class App:
         for m in residents:
             mid = m["id"]
             sc = m.get("scalars") or {}
-            spec = App.spec_breakdown(m.get("scalars") or {}, m.get("series") or {})
+            spec = App.spec_breakdown(m.get("scalars") or {}, m.get("series") or {}, m.get("spec_draft_n_max"))
             if spec["overall_pct"] is not None:
                 if spec["overall_pct"] < 55:
                     h.append(("warn", tag(mid) + "draft acceptance %.0f%% is near the ~55%% break-even; "
@@ -937,7 +957,7 @@ class App:
             if gen is None:
                 gen = pm.get("gen_tps")
             gen_txt = ("%.1f t/s" % gen) if gen else "-"
-            spec = self.spec_breakdown(m.get("scalars") or {}, m.get("series") or {})
+            spec = self.spec_breakdown(m.get("scalars") or {}, m.get("series") or {}, m.get("spec_draft_n_max"))
             short = ("%s" % stype).replace("draft-", "")
             if stype != "none" and spec.get("overall_pct") is not None:
                 spec_txt = "%s %d%%" % (short, round(spec["overall_pct"]))
@@ -1050,7 +1070,7 @@ class App:
                 L += self.panel("Throughput" + tag, tbody, w, p.green)
                 L.append("")
 
-                spec = self.spec_breakdown(m.get("scalars") or {}, m.get("series") or {})
+                spec = self.spec_breakdown(m.get("scalars") or {}, m.get("series") or {}, m.get("spec_draft_n_max"))
                 dbody = []
                 if spec["draft"]:
                     op = spec["overall_pct"]
@@ -1058,8 +1078,12 @@ class App:
                     dbody.append("  accepted  %s  %s/%s draft tokens  (%s steps)" % (
                         p.paint("%5.1f%%" % op, col), human(spec["accepted"]), human(spec["draft"]), human(spec["steps"])))
                     if spec["steps"]:
-                        dbody.append("  rate      %s accepted tokens per draft round  (a draft of 2 can "
-                                     "yield at most 3)" % p.paint("%.2f" % (spec["accepted"] / spec["steps"]), p.bblue))
+                        ceiling = spec.get("ceiling")
+                        note = ("a draft of %d can yield at most %d" % (spec["draft_depth"], ceiling)
+                                if ceiling else "draft depth not reported by this server")
+                        dbody.append("  rate      %s accepted tokens per draft round  %s" % (
+                            p.paint("%.2f" % (spec["accepted"] / spec["steps"]), p.bblue),
+                            p.paint("(%s)" % note, p.grey)))
                     dbody.append(p.paint("  KV cache  K %s / V %s   (%s)" % (
                         m.get("cache_k"), m.get("cache_v"),
                         "quantised - cheaper, slightly lower quality" if "q8" in str(m.get("cache_k")) + str(m.get("cache_v"))
@@ -1262,7 +1286,7 @@ class App:
                 out["resident"] = [{k: v for k, v in m.items() if k != "series"}
                                    for m in (snap.get("resident") or [])]
                 out["rates"] = rates
-                out["spec"] = {m["id"]: self.spec_breakdown(m.get("scalars") or {}, m.get("series") or {})
+                out["spec"] = {m["id"]: self.spec_breakdown(m.get("scalars") or {}, m.get("series") or {}, m.get("spec_draft_n_max"))
                                for m in (snap.get("resident") or [])}
                 print(json.dumps(out, default=str, indent=2))
             else:

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.3
+
+### Fixed
+- **The speculative-decoding ceiling was a hardcoded string, and it had gone stale.** The
+  `rate` line printed "(a draft of 2 can yield at most 3)" as a literal, which was true on the
+  machine it was written on and stops being true the moment `--spec-draft-n-max` changes. On a
+  server running depth 3 a round can yield **4**, so a rate of 1.74 is 43% of the maximum, not
+  the 58% that string implies. The depth is now read per model from the child's own argv, which
+  the router publishes under `status.args` on `/v1/models`, so the ceiling follows the
+  configuration instead of the machine. When a server does not report a depth the parenthetical
+  is omitted rather than guessed, on the principle that the tool never invents a reading it
+  cannot get.
+
 ## 0.3.2
 
 ### Fixed

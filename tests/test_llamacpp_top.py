@@ -646,6 +646,22 @@ class TestSpecBreakdownTakesOneModel(unittest.TestCase):
     def test_empty_is_none_not_an_exception(self):
         self.assertIsNone(lt.App.spec_breakdown({}, {})["overall_pct"])
 
+    def test_draft_depth_gives_the_real_ceiling(self):
+        """The ceiling comes from the child's own --spec-draft-n-max, not a constant. A
+        round can yield depth+1, because the target model contributes its own token."""
+        scalars = {"spec_decode_num_draft_tokens_total": 100,
+                   "spec_decode_num_accepted_tokens_total": 80,
+                   "spec_decode_num_drafts_total": 50}
+        self.assertEqual(lt.App.spec_breakdown(scalars, {}, 3)["ceiling"], 4)
+        self.assertEqual(lt.App.spec_breakdown(scalars, {}, 2)["ceiling"], 3)
+        self.assertEqual(lt.App.spec_breakdown(scalars, {}, 1)["ceiling"], 2)
+
+    def test_no_reported_depth_is_no_ceiling_rather_than_a_guess(self):
+        """A server that does not report a depth must not have one invented for it."""
+        spec = lt.App.spec_breakdown({}, {}, None)
+        self.assertIsNone(spec["draft_depth"])
+        self.assertIsNone(spec["ceiling"])
+
 
 class TestMouse(unittest.TestCase):
     """The SGR (1006) mouse encoding -- easy to get subtly wrong, so it is pinned."""
