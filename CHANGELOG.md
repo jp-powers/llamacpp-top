@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+- **Gufo is watched like a llama.cpp server.** [Gufo](https://gufo.blog/) is an AMD-tuned
+  engine for Ryzen AI machines, and it publishes llama.cpp's own Prometheus metric names on
+  `/metrics` (`llamacpp:prompt_tokens_total`, `llamacpp:predicted_tokens_seconds`, the
+  spec-decode counters) and answers `/props` and `/slots` in llama.cpp's shapes, so the
+  metric panels, sparklines and slot rendering already work against it unchanged. The engine
+  is detected from those metrics (a `gufo_` prefix) with `/props` `build_info` as the
+  fallback — Gufo's is a semver, llama.cpp's a build tag — and `--engine` forces it.
+- **The two engines differ in two places, and this release keeps them in one place each**
+  rather than assuming a router. Gufo serves **one model per process**: what `/v1/models`
+  lists is what is running, its extra ids are `--served-model-name` aliases of that same
+  model (folded into one, because drawing one model twice would double every rate, panel and
+  the resident count), and no request carries `?model=`, which on llama.cpp is the one
+  request that can order a LOAD. `--model` accepts any of the served names.
+- **A lost GPU context is raised as a hint** (`gufo_device_lost_total`) — a health signal
+  llama.cpp has no equivalent of, and one only a restart recovers from.
+
+### Changed
+- **Gufo has no per-draft-position acceptance**, so that breakdown now says so on the row
+  instead of drawing nothing. Gufo publishes `spec_decode_num_accepted_tokens_total` and no
+  per-position series, and this breakdown exists precisely to be tuned against, so its
+  absence is stated rather than left blank.
+- **Gufo's speculative settings come from its load log.** It exposes no draft ceiling on any
+  HTTP route — `/props` carries none and the metrics carry none — but logs both once per
+  load, so `--unit gufo` reads `speculative=dflash2 draft_limit=7` from the journal the log
+  panel already tails. Without the right `--unit` the depth stays **not reported**, which is
+  the honest answer rather than a guess at it.
+- **Log ageing handles both timestamp formats.** llama.cpp stamps minutes.seconds since
+  start and Gufo stamps a wall-clock date; only the former was parsed, so on Gufo every line
+  in the log panel would have shown as unaged.
+- The speculative column reads `not reported` where an engine publishes no spec type, rather
+  than `none`, which was a claim that speculation was off.
+- The KV-cache line says the type is not published rather than defaulting to "full
+  precision"; a Gufo server reports no cache quantisation, and assuming one would put a
+  quality claim on screen that no engine made.
+- The offline hint names the unit actually being watched (`--unit`) instead of hardcoding
+  `systemctl status llama-server`.
+
 ## 0.3.3
 
 ### Fixed

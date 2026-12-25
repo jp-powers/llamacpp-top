@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""llamacpp-top — a top-style TUI for llama.cpp servers, router mode included.
+"""llamacpp-top — a top-style TUI for llama.cpp servers, router mode included, and for
+the Gufo engine on the same API.
 
 Single file, standard library only, no web server and no extra port: it reads the
 server's own HTTP API and the host's sysfs/hwmon, and draws in your terminal.
@@ -19,10 +20,26 @@ shows speculative-decoding acceptance PER DRAFT POSITION
 each child's own argv, so the ceiling it prints cannot go stale when the setting
 changes), and it never invents hardware readings it cannot get.
 
+It watches Gufo too, on the same API, because Gufo publishes llama.cpp's own Prometheus
+metric names (llamacpp:*) and answers /props and /slots in llama.cpp's shapes. The two
+engines differ in exactly two places, and this file keeps them apart there rather than
+scattering conditionals:
+
+  * how a model reports that it is RUNNING. llama.cpp names it per model in
+    status.value; Gufo serves one model per process, so what /v1/models lists is what
+    is up, and the extra ids are --served-model-name aliases of that same model.
+  * how the SPECULATIVE settings are exposed. llama.cpp publishes each child's argv,
+    Gufo publishes none of it: /props has no draft limit and neither do the metrics,
+    though it does log both once per load. Where an engine does not say, the panel
+    says "not reported" rather than drawing something invented.
+
+Gufo also publishes no acceptance PER DRAFT POSITION, so that breakdown, which exists
+precisely to be tuned against, cannot be reproduced there and is labelled as absent.
+
 Licence: MIT.
 """
 
-__version__ = "0.3.3"
+__version__ = "0.4.0"
 
 import argparse
 import glob
@@ -179,13 +196,145 @@ def discover_key(explicit=None, explicit_file=None):
     return None, None
 
 
-class Server:
-    """llama-server client that works in both single-model and router mode."""
+# --------------------------------------------------------------------------------------
+# engines
+# --------------------------------------------------------------------------------------
+#
+# llama.cpp and Gufo answer much of the same API. The differences that matter are
+# collected here so the rest of the file can stay free of them.
 
-    def __init__(self, host="127.0.0.1", port=8080, key=None, timeout=5.0):
+LLAMACPP, GUFO = "llamacpp", "gufo"
+ENGINES = (LLAMACPP, GUFO)
+
+
+def engine_of(srv):
+    """Which engine a server object speaks.
+
+    An object that does not implement engine_kind() reports llama.cpp, so a test double
+    -- or any older caller -- keeps behaving exactly as it did before Gufo existed.
+    """
+    kind = getattr(srv, "engine_kind", None)
+    if kind is None:
+        return LLAMACPP
+    return kind()
+
+
+def is_loaded(engine, model):
+    """Whether a model record from /v1/models is RUNNING.
+
+    llama.cpp (router mode) says so per model in status.value, and an unloaded preset
+    must never be named to /metrics or /slots because naming one orders a LOAD.
+    Gufo has no such field and needs none: one model serves the whole process, so
+    everything it lists is live. Its extra ids are --served-model-name aliases of that
+    same model, which is why Server.models() folds them together -- drawing one model
+    twice would double every rate and every panel.
+    """
+    if engine == GUFO:
+        return True
+    return (model.get("status") or {}).get("value") == "loaded"
+
+
+def spec_from_journal_line(line):
+    """Gufo's speculative settings, as it logs them once per load.
+
+    Gufo exposes neither over HTTP: /props carries no draft limit and the metrics carry
+    none either. Its load line does, so the caller reads the journal it already tails:
+
+        [loader] event=load_completed ... context_tokens=1048576 speculative=dflash2
+        draft_limit=7 disk_cache=enabled served_names=qwen4-35b-a3b-ud-q4,qwen
+
+    Returns {} for any other line, which is how a caller knows to keep the last load's.
+    """
+    if "event=load_completed" not in line:
+        return {}
+    out = {}
+    m = re.search(r"speculative=(\S+)", line)
+    if m:
+        out["spec_type"] = m.group(1)
+    m = re.search(r"draft_limit=(-?\d+)", line)
+    if m:
+        out["draft_limit"] = int(m.group(1))
+    return out
+
+
+def argv_flag(argv, name, default=None):
+    """A value out of an argv list.
+
+    llama.cpp's router publishes each child's own argv under status.args on /v1/models,
+    and for settings the server exposes nowhere else -- the draft ceiling above all --
+    that argv is the only source, so this is how the tool reads it in one place.
+    """
+    argv = argv or []
+    if name in argv:
+        i = argv.index(name)
+        if i + 1 < len(argv):
+            return argv[i + 1]
+    return default
+
+
+class EngineCaps:
+    """How the engine is running, as far as it will say, with None where it will not.
+
+    Nothing here is guessed. A monitor that invents a draft depth is worse than one that
+    prints "not reported", because that number exists precisely to be tuned against.
+    There are two sources: llama.cpp publishes each router child's argv, and Gufo logs
+    its settings once per load and publishes them nowhere.
+    """
+
+    __slots__ = ("engine", "spec_type", "draft_limit", "vision", "cache_k", "cache_v",
+                 "weights_path", "build")
+
+    def __init__(self, engine, spec_type=None, draft_limit=None, vision=None,
+                 cache_k=None, cache_v=None, weights_path=None, build=None):
+        self.engine = engine
+        self.spec_type = spec_type
+        self.draft_limit = draft_limit
+        self.vision = vision
+        self.cache_k = cache_k
+        self.cache_v = cache_v
+        self.weights_path = weights_path
+        self.build = build
+
+    @classmethod
+    def from_argv(cls, argv, engine=LLAMACPP):
+        """llama.cpp: read the argv the router publishes for that child."""
+        return cls(engine,
+                   spec_type=argv_flag(argv, "--spec-type", "none"),
+                   draft_limit=arg_int(argv_flag(argv, "--spec-draft-n-max")),
+                   vision=("--mmproj" in (argv or [])),
+                   cache_k=argv_flag(argv, "--cache-type-k", "f16"),
+                   cache_v=argv_flag(argv, "--cache-type-v", "f16"),
+                   weights_path=argv_flag(argv, "--model"))
+
+    @classmethod
+    def from_props(cls, props, journal=None, engine=GUFO):
+        """Gufo: /props for the weights and the modalities, and its own load log line for
+        the speculative settings. Cache quantisation is published by neither the props
+        nor the metrics, so it stays None and the panel omits it rather than assuming a
+        default that may not be in force."""
+        props = props or {}
+        j = journal or {}
+        mods = props.get("modalities")
+        return cls(engine,
+                   spec_type=j.get("spec_type"),
+                   draft_limit=j.get("draft_limit"),
+                   # A missing modalities block is UNKNOWN, not "no vision": the panel
+                   # draws a flag only for True, so None is the safe reading of silence.
+                   vision=(bool(mods.get("vision")) if isinstance(mods, dict) else None),
+                   weights_path=props.get("model_path"),
+                   build=props.get("build_info"))
+
+
+class Server:
+    """llama.cpp or Gufo client; works in single-model mode and in router mode."""
+
+    def __init__(self, host="127.0.0.1", port=8080, key=None, timeout=5.0, engine="auto"):
         self.base = "http://%s:%d" % (host, port)
         self.key = key
         self.timeout = timeout
+        self.engine = engine          # "auto" | "llamacpp" | "gufo"
+        self._engine = None           # resolved, then cached
+        self._props = None            # /props, fetched at most once
 
     def get(self, path, params=None, raw=False, timeout=None):
         url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
@@ -204,16 +353,76 @@ class Server:
             raise ServerError("%s: %s" % (type(e).__name__, e))
         return body if raw else json.loads(body)
 
+    # --- which engine is this --------------------------------------------------------
+    def engine_kind(self):
+        """Resolve and cache the engine, with the evidence for it.
+
+        Gufo publishes its own metrics under a gufo_ prefix alongside llama.cpp's names,
+        so the metrics body is the tell. A bare /metrics is safe to ask for on both
+        engines: it names no model, and naming a model is the only thing that can order
+        a LOAD. If the metrics do not settle it, /props build_info does: Gufo's is a
+        semver ("0.45.0 (3b440f2)"), llama.cpp's is a build tag ("b13662-...",
+        "(unknown)"), and Gufo's own build tag is not a valid llama.cpp one.
+        """
+        if self._engine:
+            return self._engine
+        if self.engine in ENGINES:
+            self._engine = self.engine
+            return self._engine
+        self._engine = LLAMACPP              # assume, then look for the tells
+        try:
+            if re.search(r"^gufo_[a-z]", self.get("/metrics", raw=True), re.M):
+                self._engine = GUFO
+                return self._engine
+        except ServerError:
+            pass
+        try:
+            if re.match(r"^\d+\.\d+\.\d+\b", str((self.props() or {}).get("build_info") or "")):
+                self._engine = GUFO
+        except ServerError:
+            pass
+        return self._engine
+
     # --- endpoints -------------------------------------------------------------------
     def models(self):
-        return self.get("/v1/models")["data"]
+        """Model records, in the shape the rest of this file expects.
+
+        llama.cpp router mode: every preset, each carrying status.value loaded|unloaded
+        and, when loaded, that child's own argv.
+
+        Gufo: /v1/models lists the served model AND its aliases -- --served-model-name is
+        repeatable, so "qwen4-35b-a3b-ud-q4" and "qwen" are one model under two names.
+        Only the primary is kept, with the rest recorded as aliases, because every
+        downstream rate and panel is per model and reporting one model twice would
+        double them. Its status is synthesized: the process serves it, so it is loaded,
+        and there is no argv to publish because it has none.
+        """
+        raw = self.get("/v1/models")["data"]
+        if engine_of(self) != GUFO or not raw:
+            return raw
+        primary = str((self.props() or {}).get("model") or "").strip()
+        keep = next((m for m in raw if m.get("id") == primary), None) if primary else None
+        if keep is None:
+            keep = raw[0]
+        out = dict(keep)
+        out["aliases"] = [m.get("id") for m in raw if m.get("id") != keep.get("id")]
+        out["status"] = {"value": "loaded"}
+        return [out]
 
     def props(self):
-        return self.get("/props")
+        if self._props is None:
+            self._props = self.get("/props")
+        return self._props
 
     def metrics(self, model=None):
-        """Router mode needs ?model=; single-model mode does not. Try the one that fits."""
-        if model:
+        """Router mode needs ?model=; single-model mode does not. Try the one that fits.
+
+        Gufo is never given the parameter. It answers either way, but on llama.cpp naming
+        a model is the one request that can order a LOAD, and on Gufo it could only ever
+        name the single model that is already running -- so there is nothing to gain by
+        sending it and a rule to keep by not.
+        """
+        if model and engine_of(self) != GUFO:
             try:
                 return self.get("/metrics", {"model": model}, raw=True)
             except ServerError as e:
@@ -222,7 +431,7 @@ class Server:
         return self.get("/metrics", raw=True)
 
     def slots(self, model=None):
-        if model:
+        if model and engine_of(self) != GUFO:
             try:
                 return self.get("/slots", {"model": model})
             except ServerError as e:
@@ -232,7 +441,8 @@ class Server:
 
     # --- convenience -----------------------------------------------------------------
     def loaded(self):
-        return [m["id"] for m in self.models() if (m.get("status") or {}).get("value") == "loaded"]
+        eng = engine_of(self)
+        return [m["id"] for m in self.models() if is_loaded(eng, m)]
 
     def loaded_models(self):
         """Every resident model, as full records.
@@ -241,7 +451,8 @@ class Server:
         slots, so a monitor that only reports the first one hides the rest. This is
         the multi-model counterpart to active_model().
         """
-        return [m for m in self.models() if (m.get("status") or {}).get("value") == "loaded"]
+        eng = engine_of(self)
+        return [m for m in self.models() if is_loaded(eng, m)]
 
     def active_model(self):
         """The model to report on: the loaded one, or None.
@@ -252,10 +463,13 @@ class Server:
         runs --models-max 1). The first entry is alphabetical, not preferred, so
         that fallback made this tool evict production and load an unrelated model
         every time it caught the server mid-swap. Report "nothing loaded" instead.
+
+        On Gufo every listed model is live, so the same rule costs nothing there, and
+        --raw works without any of the router caveats.
         """
-        ms = self.models()
-        for m in ms:
-            if (m.get("status") or {}).get("value") == "loaded":
+        eng = engine_of(self)
+        for m in self.models():
+            if is_loaded(eng, m):
                 return m
         return None
 
@@ -272,17 +486,33 @@ _LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
 
 LOG_TS = re.compile(r"^(?:\[\d+\]\s+)?(\d+)\.(\d{2})\.(\d{3})\.(\d{3})\s")
 
+# Gufo stamps each line with a wall-clock date rather than llama.cpp's
+# minutes.seconds-since-start, so its age is a subtraction from now instead of from the
+# unit's uptime. Both are parsed, because a box can run either engine.
+LOG_ISO = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
 
-def log_age(line, svc_up):
-    """Seconds since a llama.cpp log line was written.
+
+def log_age(line, svc_up, now=None):
+    """Seconds since a log line was written, or None when the line cannot be aged.
 
     llama.cpp stamps each line with minutes.seconds since the process started, and the
-    service uptime is known, so the age is one subtraction. Returns None if the line has
-    no recognisable stamp. A line from a restarted child can read as older than it is;
-    that errs towards showing something as stale, never as live."""
+    service uptime is known, so the age is one subtraction. Gufo stamps a wall-clock date
+    (in local time, as journalctl prints it), so its age is a subtraction from now.
+    Returns None if the line has no recognisable stamp. A line from a restarted child can
+    read as older than it is; that errs towards showing something as stale, never as live.
+    """
+    line = line.strip()
+    m = LOG_ISO.match(line)
+    if m:
+        try:
+            # mktime reads the tuple as LOCAL time, which is what journalctl printed.
+            stamp = time.mktime(tuple(int(x) for x in m.groups()) + (0, 0, -1))
+            return max(0, int((now if now is not None else time.time()) - stamp))
+        except Exception:
+            return None
     if not svc_up:
         return None
-    m = LOG_TS.match(line.strip())
+    m = LOG_TS.match(line)
     if not m:
         return None
     return max(0, int(svc_up - (int(m.group(1)) * 60 + int(m.group(2)))))
@@ -531,7 +761,8 @@ class App:
             print("cannot read key file %s: no such file" % args.key_file, file=sys.stderr)
             sys.exit(2)
         key, self.key_source = discover_key(args.key, args.key_file)
-        self.srv = Server(args.host, args.port, key, timeout=args.timeout)
+        self.srv = Server(args.host, args.port, key, timeout=args.timeout,
+                          engine=getattr(args, "engine", "auto"))
         self.hw = Hardware()
         self.hist = {"tps": deque(maxlen=args.history), "power": deque(maxlen=args.history),
                      "mem": deque(maxlen=args.history), "temp": deque(maxlen=args.history),
@@ -549,6 +780,8 @@ class App:
         self.log_age = 0.0
         self.paused = False
         self._oldterm = None
+        self._gufo_key = None      # cache key for the Gufo load-log facts below
+        self._gufo_facts = {}
 
     def _explain(self, e):
         """Turn an exception into (what happened, what to do). A 401 is NOT 'unreachable'."""
@@ -559,12 +792,12 @@ class App:
                     "LLAMACPP_TOP_KEY / LLAMACPP_TOP_KEY_FILE")
         if code == 404:
             return ("HTTP 404 at %s" % self.srv.base,
-                    "reached something that is not llama-server, or the path differs")
+                    "reached something that is not the expected server, or the path differs")
         if "timed out" in str(e).lower():
             return ("timed out talking to %s" % self.srv.base,
                     "a large model may still be loading - retry, or raise --timeout")
-        return ("cannot reach llama-server at %s (%s)" % (self.srv.base, e),
-                "check: systemctl status llama-server")
+        return ("cannot reach the server at %s (%s)" % (self.srv.base, e),
+                "check: systemctl status %s" % self.args.unit)
 
     def read_log(self):
         """Tail the server's journal. Cheap enough to refresh every few seconds."""
@@ -577,28 +810,79 @@ class App:
         except Exception:
             return []
 
-    @staticmethod
-    def _svc_start():
-        """Monotonic time the llama-server unit became active, or None."""
+    def _svc_start(self):
+        """Monotonic time the MONITORED unit became active, or None.
+
+        Reads self.args.unit rather than a hardcoded llama-server: Gufo runs as its own
+        unit, and both the log panel and the log-age maths key off this. The default is
+        still llama-server, so nothing changes for the llama.cpp case.
+        """
         try:
-            ts = subprocess.run(["systemctl", "show", "llama-server",
+            ts = subprocess.run(["systemctl", "show", self.args.unit,
                                  "-p", "ActiveEnterTimestampMonotonic", "--value"],
                                 capture_output=True, text=True, timeout=3).stdout.strip()
             return int(ts) / 1e6 if ts else None
         except Exception:
             return None
 
+    # --- how the engine is running ----------------------------------------------------
+    def _caps(self, engine, model):
+        """How this model is running, from whichever source that engine publishes.
+
+        llama.cpp puts the child's argv in status.args on /v1/models. Gufo publishes no
+        argv at all, so its weights and modalities come from /props and its speculative
+        settings from the load line in its own journal. Nothing is guessed: what an
+        engine does not say stays None and the panels say "not reported".
+        """
+        if engine != GUFO:
+            return EngineCaps.from_argv((model.get("status") or {}).get("args"), engine)
+        get = getattr(self.srv, "props", None)
+        props = None
+        if get is not None:
+            try:
+                props = get()
+            except ServerError:
+                props = None
+        return EngineCaps.from_props(props, self.gufo_journal_facts(), engine)
+
+    def gufo_journal_facts(self):
+        """Gufo's speculative settings, which it logs once per load and serves nowhere.
+
+        /props carries no draft ceiling and the metrics carry no limit either, so the
+        load line in the journal that the log panel already tails is the only source.
+        Read once per service start, because the values change only on a reload. If
+        --unit does not name the unit running Gufo the line is simply absent, which
+        leaves the draft depth "not reported" rather than guessed at.
+        """
+        key = (self.args.unit, self.svc_start)
+        if self._gufo_key == key:
+            return self._gufo_facts
+        facts = {}
+        try:
+            r = subprocess.run(["journalctl", "-u", self.args.unit, "--no-pager", "-o", "cat",
+                                "-n", "4000"], capture_output=True, text=True, timeout=6)
+            for line in r.stdout.splitlines():
+                got = spec_from_journal_line(line)
+                if got:
+                    facts = got          # the LAST load is the one in force
+        except Exception:
+            facts = {}
+        self._gufo_key, self._gufo_facts = key, facts
+        return facts
+
     # --- one poll ---------------------------------------------------------------------
     def poll(self):
         """Collect everything; never raise — fill what we can and note what we cannot."""
         out = {"ts": time.time(), "error": None}
         try:
+            eng = engine_of(self.srv)
             ms = self.srv.models()
         except ServerError as e:
             out["error"], out["hint"] = self._explain(e)
             return out
 
-        loaded = [m for m in ms if (m.get("status") or {}).get("value") == "loaded"]
+        loaded = [m for m in ms if is_loaded(eng, m)]
+        out["engine"] = eng
         out["models"] = ms
         out["loaded"] = loaded
         # Never fall back to ms[0]: in router mode naming a model forces a LOAD, so
@@ -619,11 +903,14 @@ class App:
         # resident one, so an unloaded --model is reported as an error, not loaded.
         watch = loaded
         if self.watch_model:
-            watch = [m for m in loaded if m["id"] == self.watch_model]
+            watch = [m for m in loaded
+                     if self.watch_model in [m["id"]] + list(m.get("aliases") or [])]
             if not watch:
                 out["error"] = ("model %r is not resident (this monitor will not order "
                                 "a load)" % self.watch_model)
-                out["hint"] = "resident: %s" % (", ".join(m["id"] for m in loaded) or "none")
+                known = [i for m in loaded for i in [m["id"]] + list(m.get("aliases") or [])]
+                out["hint"] = "%s: %s" % ("serves" if eng == GUFO else "resident",
+                                          ", ".join(known) or "none")
                 return out
 
         # A --models-max N router can hold SEVERAL models at once, each with its own
@@ -634,21 +921,21 @@ class App:
         for m in watch:
             mid = m["id"]
             argv = ((m.get("status") or {}).get("args")) or []
-
-            def flag(name, default=None, argv=argv):
-                if name in argv:
-                    i = argv.index(name)
-                    if i + 1 < len(argv):
-                        return argv[i + 1]
-                return default
+            caps = self._caps(eng, m)
 
             d = {"id": mid, "model": m, "scalars": {}, "series": {},
                  "slots": None, "slot_decoded": {}, "metrics_error": None,
-                 "cache_k": flag("--cache-type-k", "f16"),
-                 "cache_v": flag("--cache-type-v", "f16"),
-                 "ngl": flag("--n-gpu-layers"),
-                 "spec_draft_n_max": arg_int(flag("--spec-draft-n-max")),
-                 "weights_bytes": model_weights_bytes(flag("--model"))}
+                 "cache_k": caps.cache_k,
+                 "cache_v": caps.cache_v,
+                 # Kept because the single-model compatibility block below copies it,
+                 # though nothing draws it. llama.cpp only; Gufo has no ngl notion.
+                 "ngl": argv_flag(argv, "--n-gpu-layers") if eng == LLAMACPP else None,
+                 "spec_type": caps.spec_type,
+                 "vision": caps.vision,
+                 "build": caps.build,
+                 "engine": caps.engine,
+                 "spec_draft_n_max": caps.draft_limit,
+                 "weights_bytes": model_weights_bytes(caps.weights_path)}
             if d["weights_bytes"]:
                 weights_total += d["weights_bytes"]
             try:
@@ -860,6 +1147,9 @@ class App:
             if sc.get("requests_deferred", 0):
                 h.append(("warn", tag(mid) + "%d request(s) queued - all slots busy; raise --parallel "
                                       "for more agents" % int(sc["requests_deferred"])))
+            if sc.get("gufo_device_lost_total"):
+                h.append(("warn", tag(mid) + "the engine reported %d lost GPU context(s) - a new "
+                                  "process is the only recovery from that" % int(sc["gufo_device_lost_total"])))
             pm = rates_pm.get(mid) or {}
             if (pm.get("interval_accept_pct") is not None and pm["interval_accept_pct"] < 20
                     and pm.get("interval_drafts", 0) > 50):
@@ -915,7 +1205,8 @@ class App:
             snap = self.last_good
         elif stale:
             H.append(p.paint("  " + stale, p.bred))
-            H.append(p.paint("  " + (snap.get("hint") or "check: systemctl status llama-server"), p.grey))
+            H.append(p.paint("  " + (snap.get("hint")
+                                     or "check: systemctl status %s" % self.args.unit), p.grey))
             return H, B, F
 
         act = snap.get("active")
@@ -925,8 +1216,16 @@ class App:
         ver = _rd("/opt/llama.cpp/VERSION", str, "") or ""
         head = "llamacpp-top %s" % __version__
         up = (time.clock_gettime(time.CLOCK_MONOTONIC) - self.svc_start) if self.svc_start else snap.get("uptime", 0)
-        right = "%s%s  ·  service up %s  ·  %s" % ("llama.cpp " if ver else "", ver,
-                                                   dur(up), time.strftime("%H:%M:%S"))
+        if (snap.get("engine") or LLAMACPP) == GUFO:
+            # Gufo's build comes from /props, which is right even for a remote box --
+            # unlike the llama.cpp branch, which reads a local file and so only knows the
+            # version of the machine it is running on.
+            gver = next((m.get("build") for m in (snap.get("resident") or []) if m.get("build")), "")
+            right = "gufo %s  ·  service up %s  ·  %s" % (gver or "(build not reported)",
+                                                          dur(up), time.strftime("%H:%M:%S"))
+        else:
+            right = "%s%s  ·  service up %s  ·  %s" % ("llama.cpp " if ver else "", ver,
+                                                       dur(up), time.strftime("%H:%M:%S"))
         H.append(p.paint(head, p.bold) + " " * max(1, w - len(head) - len(right)) + p.paint(right, p.grey))
         H.append(p.paint("─" * w, p.grey))
         if stale:
@@ -942,11 +1241,10 @@ class App:
         mbody = []
         for m in residents:
             mod = m.get("model") or {}
-            args = (mod.get("status") or {}).get("args") or []
-            stype = "none"
-            if "--spec-type" in args:
-                i = args.index("--spec-type")
-                stype = args[i + 1] if i + 1 < len(args) else "?"
+            # The engine's own report of how it speculates: llama.cpp from the child's
+            # argv, Gufo from its load log line. None means it does not publish it, which
+            # is not the same as "none" and must not be drawn as one.
+            stype = m.get("spec_type")
             sl = m.get("slots") or []
             if sl:
                 ctx_txt = "%d x %s" % (len(sl), human(sl[0].get("n_ctx")))
@@ -961,14 +1259,16 @@ class App:
             gen_txt = ("%.1f t/s" % gen) if gen else "-"
             spec = self.spec_breakdown(m.get("scalars") or {}, m.get("series") or {}, m.get("spec_draft_n_max"))
             short = ("%s" % stype).replace("draft-", "")
-            if stype != "none" and spec.get("overall_pct") is not None:
+            if stype is None:
+                spec_txt = "not reported"
+            elif stype != "none" and spec.get("overall_pct") is not None:
                 spec_txt = "%s %d%%" % (short, round(spec["overall_pct"]))
             elif stype != "none":
                 spec_txt = short
             else:
                 spec_txt = "none"
             flags = ""
-            if "--mmproj" in args:
+            if m.get("vision"):
                 flags = "  " + p.paint("VISION", p.magenta)
             mbody.append("  %s %s %s  ctx %-13s %-9s %9s  spec %-9s%s" % (
                 p.paint("●", p.bgreen), p.paint("%-28s" % (m["id"][:28]), p.bold),
@@ -1086,10 +1386,17 @@ class App:
                         dbody.append("  rate      %s accepted tokens per draft round  %s" % (
                             p.paint("%.2f" % (spec["accepted"] / spec["steps"]), p.bblue),
                             p.paint("(%s)" % note, p.grey)))
-                    dbody.append(p.paint("  KV cache  K %s / V %s   (%s)" % (
-                        m.get("cache_k"), m.get("cache_v"),
-                        "quantised - cheaper, slightly lower quality" if "q8" in str(m.get("cache_k")) + str(m.get("cache_v"))
-                        else "full precision"), p.grey))
+                    ck, cv = m.get("cache_k"), m.get("cache_v")
+                    if ck is None and cv is None:
+                        # Saying "full precision" here would be asserting a default this
+                        # engine never published. The KV quant is a real quality lever,
+                        # so it is better to admit it is unknown.
+                        dbody.append(p.paint("  KV cache  type not published by this engine", p.grey))
+                    else:
+                        dbody.append(p.paint("  KV cache  K %s / V %s   (%s)" % (
+                            ck, cv,
+                            "quantised - cheaper, slightly lower quality" if "q8" in str(ck) + str(cv)
+                            else "full precision"), p.grey))
                     if spec["per_pos"]:
                         parts = []
                         for pos, pct in spec["per_pos"]:
@@ -1099,10 +1406,22 @@ class App:
                             drop = (spec["per_pos"][0][1] or 0) - (spec["per_pos"][-1][1] or 0)
                             dbody.append(p.paint("  the last position is %.0f points below the first - that gap is "
                                                  "what a deeper draft has to earn back" % drop, p.grey))
+                    elif m.get("engine") == GUFO:
+                        # Not an oversight and not a bug to "fix" by inventing numbers:
+                        # gufo publishes draft totals and no per-position series, and this
+                        # breakdown exists precisely to be tuned against, so say so.
+                        dbody.append(p.paint("  by draft position: not published by this engine "
+                                             "- it reports draft totals only", p.grey))
                 else:
-                    dbody.append(p.paint("  no speculation active on this model (spec-type = none)", p.grey))
-                    dbody.append(p.paint("  for a model whose GGUF has MTP heads, spec-type = draft-mtp is "
-                                         "near-free speed", p.grey))
+                    if m.get("spec_type") is None:
+                        dbody.append(p.paint("  no speculative drafts this interval, and this engine does "
+                                             "not publish its settings", p.grey))
+                        dbody.append(p.paint("  (llama.cpp publishes each child's argv; Gufo logs its own "
+                                             "once per load, so --unit has to name it)", p.grey))
+                    else:
+                        dbody.append(p.paint("  no speculation active on this model (spec-type = none)", p.grey))
+                        dbody.append(p.paint("  for a model whose GGUF has MTP heads, spec-type = draft-mtp is "
+                                             "near-free speed", p.grey))
                 L += self.panel("Speculative decoding" + tag, dbody, w, p.cyan)
                 L.append("")
 
@@ -1536,7 +1855,8 @@ def scroll_delta_mouse(kind):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="llamacpp-top",
-        description="A top-style TUI for llama.cpp servers (single-model and router mode).",
+        description="A top-style TUI for llama.cpp servers (single-model and router mode) "
+                    "and for the Gufo engine.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""examples:
   llamacpp-top                              live dashboard on 127.0.0.1:8080
@@ -1548,6 +1868,11 @@ notes:
   * router mode (llama-server --models-preset ...) needs ?model=<id> on /metrics and
     /slots; this tool always supplies it, which is why most monitors show 400s here.
   * the server must be started with --metrics.
+  * gufo is detected automatically and never needs ?model=: one model serves the whole
+    process, its extra /v1/models ids are --served-model-name aliases of that same
+    model, and it publishes llama.cpp's own metric names. Its speculative settings are
+    on no HTTP route, so pass --unit gufo to read them from its load log; it publishes
+    no acceptance PER DRAFT POSITION at all, and the panel says so.
   * GPU power is read from the driver's averaged sensor, which lags ~10-30 s after a
     load stops; a one-shot reading taken immediately after work will read high.
 """)
@@ -1562,6 +1887,10 @@ notes:
     p.add_argument("--model", default=os.environ.get("LLAMACPP_TOP_MODEL"),
                    help="watch only this model id; it must ALREADY be resident, because naming "
                         "an idle model would load it (default: show every resident model)")
+    p.add_argument("--engine", choices=("auto",) + ENGINES,
+                   default=os.environ.get("LLAMACPP_TOP_ENGINE", "auto"),
+                   help="server engine (default: auto -- detected from the metrics and "
+                        "/props, so this is only needed to force it)")
     p.add_argument("-i", "--interval", type=float, default=2.0, help="refresh seconds (default 2)")
     p.add_argument("-n", "--history", type=int, default=60, help="sparkline history points (default 60)")
     p.add_argument("-W", "--width", type=int, default=None, help="force output width")

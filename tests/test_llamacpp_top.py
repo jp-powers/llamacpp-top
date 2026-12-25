@@ -13,6 +13,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -733,6 +734,363 @@ class TestFixedFrame(unittest.TestCase):
         app, snap, (H, B, F) = self._parts()
         rates = app.rates(snap)
         self.assertEqual(app.render_lines(snap, rates), H + B + F)
+
+
+# --------------------------------------------------------------------------------------
+# Gufo (added 2026-12-25)
+#
+# Every fixture below is a real capture from a running gufo 0.45.0 on Strix Halo -- the
+# GEEKOM A9 at 172.16.16.192:8081 -- not an invention. A fixture built from the actual
+# bytes that got misread makes the test a regression against the engine; one built from a
+# guess at the shape only tests the guess.
+# --------------------------------------------------------------------------------------
+
+GUFO_MODELS = {"object": "list", "data": [
+    {"id": "qwen4-35b-a3b-ud-q4", "object": "model", "created": 1798202454,
+     "owned_by": "gufo", "context_length": 1048576,
+     "architecture": {"input_modalities": ["text", "image"]}},
+    {"id": "qwen", "object": "model", "created": 1798202454, "owned_by": "gufo",
+     "context_length": 1048576, "architecture": {"input_modalities": ["text", "image"]}},
+]}
+
+GUFO_PROPS = {"model": "qwen4-35b-a3b-ud-q4", "model_alias": "qwen4-35b-a3b-ud-q4",
+              "template": "", "model_info": {},
+              "model_path": "/srv/models/gufo/qwen4-35b-a3b-q4/UD-Q4_K_XL/"
+                            "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+              "build_info": "0.45.0 (3b440f2)", "total_slots": 1,
+              "default_generation_settings": {"n_ctx": 1048576, "params": {
+                  "temperature": 1, "top_k": 20, "top_p": 0.949999988079071, "min_p": 0,
+                  "seed": -1, "repeat_penalty": 1, "repeat_last_n": 64,
+                  "frequency_penalty": 0, "presence_penalty": 0,
+                  "max_tokens": -1, "n_predict": -1}},
+              "modalities": {"vision": True, "video": False, "audio": False}}
+
+GUFO_SLOTS = [{"id": 0, "n_ctx": 1048576, "speculative": True, "is_processing": False,
+               "id_task": -1, "task_id": -1, "state": 0, "n_prompt_tokens": 0,
+               "n_prompt_tokens_cache": 0, "n_prompt_tokens_processed": 0, "prompt_ms": 0,
+               "predicted_ms": 0, "draft_rounds": 0, "draft_proposed": 0,
+               "draft_accepted": 0, "prompt": "",
+               "next_token": [{"has_next_token": False, "has_new_line": False,
+                               "n_remain": -1, "n_decoded": 0}],
+               "model": "qwen4-35b-a3b-ud-q4"}]
+
+GUFO_METRICS = '''# HELP gufo_device_lost_total Confirmed GPU context losses
+# TYPE gufo_device_lost_total counter
+gufo_device_lost_total 0
+# HELP llamacpp:prompt_tokens_total Total prompt tokens processed, excluding cache hits
+llamacpp:prompt_tokens_total 25847
+llamacpp:prompt_tokens_cached_total 91432
+llamacpp:prompt_seconds_total 7.1331379579999989
+llamacpp:tokens_predicted_total 1969
+llamacpp:tokens_predicted_seconds_total 13.981337781000001
+llamacpp:n_tokens_max 27267
+llamacpp:spec_decode_num_drafts_total 521
+llamacpp:spec_decode_num_draft_tokens_total 1934
+llamacpp:spec_decode_num_accepted_tokens_total 1424
+gufo_spec_lookup_tokens_total 49
+gufo_spec_lookup_accepted_tokens_total 28
+llamacpp:prompt_tokens_seconds 2285.0224750310504
+llamacpp:predicted_tokens_seconds 140.78668421580872
+llamacpp:requests_processing 0
+llamacpp:requests_deferred 0
+llamacpp:kv_cache_usage_ratio 0
+'''
+
+GUFO_LOAD_LINE = (
+    "2026-12-25 12:19:59 [INFO] [loader] event=load_completed kind=text elapsed_ms=21102 "
+    "model=qwen4-35b-a3b-ud-q4 sessions=1 context_tokens=1048576 speculative=dflash2 "
+    "draft_limit=7 disk_cache=enabled served_names=qwen4-35b-a3b-ud-q4,qwen rss_mib=607")
+
+
+class GufoServer(lt.Server):
+    '''The real Server with its HTTP layer replaced by those captures.'''
+
+    def __init__(self, metrics=GUFO_METRICS, **kw):
+        super().__init__("127.0.0.1", 8081, None, **kw)
+        self.asked = []
+        self._metrics_body = metrics
+
+    def get(self, path, params=None, raw=False, timeout=None):
+        self.asked.append((path, params))
+        if path == "/metrics":
+            if self._metrics_body is None:
+                raise lt.ServerError("HTTP 404 from /metrics", code=404)
+            return self._metrics_body
+        body = {"/v1/models": GUFO_MODELS, "/props": GUFO_PROPS,
+                "/slots": GUFO_SLOTS}.get(path)
+        if body is None:
+            raise lt.ServerError("HTTP 404 from " + path, code=404)
+        return body
+
+
+def gufo_app(*extra):
+    app = lt.App(lt.build_parser().parse_args(["--port", "8081", "--no-log"] + list(extra)))
+    app.srv = GufoServer()
+    return app
+
+
+class TestGufoDetection(unittest.TestCase):
+
+    def test_a_double_without_engine_kind_still_reads_as_llamacpp(self):
+        '''A test fake, or any older caller, must behave exactly as it did before.'''
+        class Old(object):
+            pass
+        self.assertEqual(lt.engine_of(Old()), lt.LLAMACPP)
+
+    def test_gufo_own_metric_prefix_identifies_it(self):
+        self.assertEqual(GufoServer().engine_kind(), lt.GUFO)
+
+    def test_build_info_identifies_gufo_when_the_metrics_are_unavailable(self):
+        '''/metrics needs the server started with --metrics; /props always answers.'''
+        self.assertEqual(GufoServer(metrics=None).engine_kind(), lt.GUFO)
+
+    def test_a_llamacpp_build_tag_is_not_mistaken_for_gufo(self):
+        srv = GufoServer(metrics="# TYPE x counter\nx 1\n")
+        srv._props = dict(GUFO_PROPS, build_info="b13662-532f04bf6")
+        self.assertEqual(srv.engine_kind(), lt.LLAMACPP)
+
+    def test_an_unknown_build_tag_is_not_mistaken_for_gufo(self):
+        srv = GufoServer(metrics="")
+        srv._props = dict(GUFO_PROPS, build_info="(unknown)")
+        self.assertEqual(srv.engine_kind(), lt.LLAMACPP)
+
+    def test_an_explicit_engine_is_trusted_without_asking_anything(self):
+        srv = GufoServer(engine="gufo")
+        self.assertEqual(srv.engine_kind(), lt.GUFO)
+        self.assertEqual(srv.asked, [])
+
+    def test_detection_asks_only_for_a_nameless_metrics(self):
+        '''A bare /metrics is the safe probe: it names no model, and naming one is the
+        only request that can order a LOAD on llama.cpp.'''
+        srv = GufoServer()
+        srv.engine_kind()
+        self.assertEqual(srv.asked, [("/metrics", None)])
+
+
+class TestGufoIsOneModelNotTwo(unittest.TestCase):
+
+    def test_the_served_names_fold_into_one_model(self):
+        '''--served-model-name is repeatable, so /v1/models lists one model twice. Drawing
+        it twice would double every rate, every panel and the resident count.'''
+        ms = GufoServer().models()
+        self.assertEqual(len(ms), 1)
+        self.assertEqual(ms[0]["id"], "qwen4-35b-a3b-ud-q4")
+
+    def test_the_other_served_names_are_kept_as_aliases(self):
+        self.assertEqual(GufoServer().models()[0]["aliases"], ["qwen"])
+
+    def test_the_folded_model_reports_as_loaded(self):
+        srv = GufoServer()
+        self.assertEqual(srv.loaded(), ["qwen4-35b-a3b-ud-q4"])
+        self.assertEqual(srv.active_model()["id"], "qwen4-35b-a3b-ud-q4")
+
+    def test_an_alias_selects_the_model(self):
+        '''--model qwen addresses that same model and must not read as missing.'''
+        out = gufo_app("--model", "qwen").poll()
+        self.assertIsNone(out["error"])
+        self.assertEqual([m["id"] for m in out["resident"]], ["qwen4-35b-a3b-ud-q4"])
+
+    def test_an_unknown_model_is_refused_and_the_hint_lists_the_aliases(self):
+        out = gufo_app("--model", "nope").poll()
+        self.assertIn("not resident", out["error"])
+        self.assertIn("qwen", out["hint"])
+
+    def test_no_request_ever_carries_a_model_parameter(self):
+        app = gufo_app()
+        app.poll()
+        sent = [p for p in app.srv.asked if p[1]]
+        self.assertEqual(sent, [], "Gufo must never be asked with ?model=")
+
+
+class TestGufoCapabilities(unittest.TestCase):
+
+    def test_the_load_line_gives_the_speculative_settings(self):
+        self.assertEqual(lt.spec_from_journal_line(GUFO_LOAD_LINE),
+                         {"spec_type": "dflash2", "draft_limit": 7})
+
+    def test_a_line_that_is_not_a_load_gives_nothing(self):
+        '''So a caller keeps the last load's values instead of blanking them.'''
+        self.assertEqual(lt.spec_from_journal_line(
+            "2026-12-25 12:20:15 [INFO] [http] request=r5 event=completed status=200"), {})
+
+    def test_caps_come_from_props_and_the_log_line(self):
+        caps = lt.EngineCaps.from_props(GUFO_PROPS,
+                                        {"spec_type": "dflash2", "draft_limit": 7})
+        self.assertEqual(caps.spec_type, "dflash2")
+        self.assertEqual(caps.draft_limit, 7)
+        self.assertTrue(caps.vision)
+        self.assertTrue(caps.weights_path.endswith(
+            "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"))
+        self.assertEqual(caps.build, "0.45.0 (3b440f2)")
+
+    def test_caps_do_not_invent_a_cache_quant_or_a_draft_depth(self):
+        '''Neither is published anywhere on Gufo's HTTP API, and putting an assumed f16 or
+        0 in front of the user would be reporting a number no engine reported.'''
+        caps = lt.EngineCaps.from_props(GUFO_PROPS, {})
+        self.assertIsNone(caps.cache_k)
+        self.assertIsNone(caps.cache_v)
+        self.assertIsNone(caps.draft_limit)
+        self.assertIsNone(caps.spec_type)
+
+    def test_caps_with_no_props_at_all_do_not_raise(self):
+        self.assertIsNone(lt.EngineCaps.from_props(None, None).vision)
+
+    def test_llamacpp_caps_still_come_from_the_child_argv(self):
+        '''The existing source has to keep working: this is not a Gufo-only path.'''
+        caps = lt.EngineCaps.from_argv(["--spec-type", "draft-mtp", "--spec-draft-n-max", "3",
+                                        "--mmproj", "/x/mmproj.gguf",
+                                        "--cache-type-k", "q8_0"])
+        self.assertEqual(caps.spec_type, "draft-mtp")
+        self.assertEqual(caps.draft_limit, 3)
+        self.assertTrue(caps.vision)
+        self.assertEqual(caps.cache_k, "q8_0")
+
+    def test_the_poll_records_gufo_engine_and_capabilities(self):
+        app = gufo_app()
+        app.gufo_journal_facts = lambda: {"spec_type": "dflash2", "draft_limit": 7}
+        out = app.poll()
+        self.assertEqual(out["engine"], lt.GUFO)
+        self.assertEqual(len(out["resident"]), 1)
+        m = out["resident"][0]
+        self.assertEqual(m["spec_draft_n_max"], 7)
+        self.assertEqual(m["spec_type"], "dflash2")
+        self.assertTrue(m["vision"])
+        self.assertIsNone(m["cache_k"])
+        self.assertEqual(m["slots"][0]["n_ctx"], 1048576)
+
+    def test_the_poll_degrades_to_not_reported_without_the_log_line(self):
+        app = gufo_app()
+        app.gufo_journal_facts = lambda: {}
+        m = app.poll()["resident"][0]
+        self.assertIsNone(m["spec_draft_n_max"])
+        self.assertIsNone(m["spec_type"])
+
+
+class TestHintNamesTheMonitoredUnit(unittest.TestCase):
+
+    def test_the_recovery_hint_names_the_unit_being_watched(self):
+        app = gufo_app("--unit", "gufo")
+        app.srv.base = "http://127.0.0.1:9"          # refused, so the reach advice is used
+        what, what_to_do = app._explain(lt.ServerError("URLError: refused"))
+        self.assertIn("cannot reach", what)
+        self.assertIn("systemctl status gufo", what_to_do)
+
+    def test_the_default_hint_is_still_llama_server(self):
+        app = gufo_app()
+        _, what_to_do = app._explain(lt.ServerError("URLError: refused"))
+        self.assertIn("systemctl status llama-server", what_to_do)
+
+    def test_a_404_does_not_claim_the_other_server_is_running(self):
+        app = gufo_app()
+        what, _ = app._explain(lt.ServerError("HTTP 404", code=404))
+        self.assertIn("404", what)
+
+
+class TestGufoMetricsAndRender(unittest.TestCase):
+
+    def _app(self, facts=None):
+        app = gufo_app()
+        if facts is None:
+            facts = {"spec_type": "dflash2", "draft_limit": 7}
+        app.gufo_journal_facts = lambda: facts
+        return app
+
+    def test_the_llamacpp_metric_names_gufo_publishes_are_parsed(self):
+        scalars, _ = lt.parse_prometheus(GUFO_METRICS)
+        self.assertEqual(scalars["tokens_predicted_total"], 1969)
+        self.assertEqual(scalars["spec_decode_num_accepted_tokens_total"], 1424)
+        self.assertEqual(scalars["spec_decode_num_draft_tokens_total"], 1934)
+        self.assertEqual(scalars["requests_deferred"], 0)
+
+    def test_acceptance_is_computed_from_gufos_real_totals(self):
+        scalars, series = lt.parse_prometheus(GUFO_METRICS)
+        spec = lt.App.spec_breakdown(scalars, series, 7)
+        self.assertEqual(round(spec["overall_pct"], 1), 73.6)      # 1424 / 1934
+        self.assertEqual(spec["ceiling"], 8)
+        self.assertEqual(spec["per_pos"], [], "Gufo publishes no per-position series")
+
+    def test_the_spec_panel_says_the_position_breakdown_is_absent(self):
+        '''It exists to be tuned against, so its absence is stated, not left blank.'''
+        app = self._app()
+        out = app.poll()
+        self.assertIn("by draft position: not published by this engine",
+                      app.render(out, app.rates(out)))
+
+    def test_the_cache_line_is_not_asserted_when_the_engine_does_not_say(self):
+        app = self._app()
+        out = app.poll()
+        text = app.render(out, app.rates(out))
+        self.assertIn("KV cache  type not published by this engine", text)
+        self.assertNotIn("full precision", text)
+
+    def test_the_title_bar_names_gufo_and_its_build(self):
+        app = self._app()
+        out = app.poll()
+        head = app.render_parts(out, app.rates(out))[0][0]
+        self.assertIn("gufo 0.45.0 (3b440f2)", head)
+
+    def test_vision_is_taken_from_the_props_not_from_an_argv(self):
+        app = gufo_app("--width", "200")
+        app.gufo_journal_facts = lambda: {"spec_type": "dflash2", "draft_limit": 7}
+        out = app.poll()
+        text = app.render(out, app.rates(out))
+        self.assertIn("VISION", text)
+        self.assertIn("ctx 1 x 1,048,576", text)
+
+    def test_the_spec_column_names_what_the_engine_says(self):
+        app = self._app()
+        out = app.poll()
+        self.assertIn("spec dflash2", app.render(out, app.rates(out)))
+
+    def test_an_unreported_spec_type_reads_as_not_reported_not_as_none(self):
+        '''"none" claims speculation is off. Unknown is not that claim. The frame is widened
+        because this text is the last thing on the Models row and a narrow terminal
+        truncates it, which is a separate concern from what the row says.'''
+        app = gufo_app("--width", "200")
+        app.gufo_journal_facts = lambda: {}
+        out = app.poll()
+        text = app.render(out, app.rates(out))
+        self.assertIn("spec not reported", text)
+        self.assertNotIn("spec none", text)
+
+    def test_a_lost_gpu_context_is_raised_as_a_hint(self):
+        '''llama.cpp publishes no equivalent, and only a restart recovers from one.'''
+        app = self._app()
+        out = app.poll()
+        out["resident"][0]["scalars"]["gufo_device_lost_total"] = 2
+        hints = " ".join(msg for _, msg in lt.App.hints(out, {"per_model": {}}))
+        self.assertIn("lost GPU context", hints)
+
+    def test_no_hint_when_no_context_was_ever_lost(self):
+        app = self._app()
+        out = app.poll()
+        hints = " ".join(msg for _, msg in lt.App.hints(out, {"per_model": {}}))
+        self.assertNotIn("lost GPU context", hints)
+
+
+class TestLogAgeAcceptsGufoTimestamps(unittest.TestCase):
+    '''llama.cpp stamps minutes.seconds since start; Gufo stamps a wall-clock date. A log
+    panel that cannot age a line shows nothing useful, or shows it as live forever.'''
+
+    ISO = "2026-12-25 12:19:59 [INFO] [loader] event=load_completed model=x"
+
+    @staticmethod
+    def _stamp():
+        '''The same local-time conversion the implementation uses, so the test does not
+        depend on the machine's timezone (CI runs UTC, the boxes do not).'''
+        return time.mktime((2026, 12, 25, 12, 19, 59, 0, 0, -1))
+
+    def test_a_iso_stamp_is_aged_against_now(self):
+        self.assertEqual(lt.log_age(self.ISO, None, now=self._stamp() + 90), 90)
+
+    def test_an_iso_line_does_not_need_the_service_uptime(self):
+        '''svc_up=0 would make the llama.cpp branch return None, so 5 proves the ISO one
+        produced it.'''
+        self.assertEqual(lt.log_age(self.ISO, 0, now=self._stamp() + 5), 5)
+
+    def test_the_llamacpp_path_is_unchanged(self):
+        self.assertEqual(lt.log_age("31.17.256.878 W srv unauthorized", 32 * 60), 43)
+        self.assertIsNone(lt.log_age("no timestamp here", 100))
 
 
 if __name__ == "__main__":
