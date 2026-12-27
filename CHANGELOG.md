@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.4.1
+
+### Fixed
+- **A single-model `llama-server` is no longer shown as unloaded.** A plain
+  `llama-server -m model.gguf` (no `--models-preset`) publishes **no `status` key** on
+  `/v1/models` -- that field is something the ROUTER adds -- and `is_loaded()` read its
+  absence as "unloaded". The model was then folded into the dim "unloaded" line and the
+  **Slots, Throughput and Speculative-decoding panels never appeared at all**. Absence of
+  `status` now means "not a router preset", i.e. the one model the process serves, which
+  is running by definition. Router behaviour is unchanged: every router model carries a
+  `status`, so those still decide. (Reported in #1.)
+- **The header shows the server's build again.** It read `/opt/llama.cpp/VERSION` only, so
+  an install anywhere else -- a distro package, `/usr/local/bin/llama-server` -- left the
+  build blank. It now prefers the server's own `/props` `build_info`, which is correct for
+  a remote `--host` too, and falls back to a LOCAL source (`/opt/llama.cpp/VERSION`, then
+  `llama-server --version`) only when the server IS this machine, so a remote box can
+  never be labelled with the local binary's build. Note that `llama_print_build_info()`
+  writes its `version: <build> (...)` line to **stderr**, not stdout, so the probe reads
+  both streams. (Reported in #1.)
+- **One `[N/A]` field no longer blanks the whole GPU panel.** Mining and compute cards (the
+  CMP series especially) return `[N/A]` for values the driver does not expose -- `power.draw`
+  and `clocks.sm` above all, and a GB10 returns it for `memory.used`/`memory.total` -- and
+  the parser did `int(float(f[i]))` across every field at once, so a single unreadable field
+  raised, the bare `except` swallowed it, and the panel went empty rather than showing the
+  fields it *could* read. Each field is now parsed on its own and an unreadable one is
+  omitted. (Reported in #1.)
+
+### Added
+- **NVIDIA multi-GPU telemetry.** A box with more than one card now gets a block per GPU in
+  the Hardware panel -- load, VRAM, power, temperature and SM clock for each -- instead of
+  only the first card's figures. `nvidia-smi` returns one CSV line per card and the tool
+  read `splitlines()[0]`, so every card after the first was invisible. A single card keeps
+  the previous single-GPU layout, and the memory-trend sparkline still tracks card 0.
+  (Reported in #1.)
+
+### Tests
+- 150 tests (was 132): the single-model `/v1/models` shape exactly as llama.cpp emits it,
+  the build-resolution order including the remote-host case, the two-card `nvidia-smi` CSV
+  shape, per-field `[N/A]` tolerance, the per-GPU rendering, and the single-card layout
+  staying exactly as it was.
+
 ## 0.4.0
 
 ### Added

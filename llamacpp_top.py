@@ -39,7 +39,7 @@ precisely to be tuned against, cannot be reproduced there and is labelled as abs
 Licence: MIT.
 """
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 import argparse
 import glob
@@ -228,10 +228,19 @@ def is_loaded(engine, model):
     everything it lists is live. Its extra ids are --served-model-name aliases of that
     same model, which is why Server.models() folds them together -- drawing one model
     twice would double every rate and every panel.
+
+    A SINGLE-model llama-server (plain `llama-server -m model.gguf`, no
+    --models-preset) publishes no status at all: the field is something the ROUTER
+    adds. Its absence therefore means "not a router preset", i.e. the one model this
+    process serves, which is running by definition. Reading that absence as "unloaded"
+    left every single-model server with no Slots and no Throughput panel.
     """
     if engine == GUFO:
         return True
-    return (model.get("status") or {}).get("value") == "loaded"
+    st = model.get("status")
+    if st is None:
+        return True
+    return (st or {}).get("value") == "loaded"
 
 
 def spec_from_journal_line(line):
@@ -629,12 +638,68 @@ def _hwmon(name):
     return None
 
 
+_LOCAL_BUILD = None      # memoised: the probe spawns a process, so it runs at most once
+
+
+def local_llama_build():
+    """The build of a llama-server on THIS machine, or "".
+
+    Only meaningful when the server being watched IS this machine, so the caller
+    checks that first. /opt/llama.cpp/VERSION is written by a source build; a distro or
+    /usr/local install leaves only the binary, whose own --version is the last resort.
+    Both describe the LOCAL binary, which is why a remote --host must use neither:
+    printing this machine's build as the server's would be inventing a reading, and
+    that is the one thing this tool refuses to do.
+    """
+    global _LOCAL_BUILD
+    if _LOCAL_BUILD is None:
+        ver = _rd("/opt/llama.cpp/VERSION", str, "") or ""
+        if not ver:
+            exe = shutil.which("llama-server")
+            if exe:
+                try:
+                    res = subprocess.run([exe, "--version"], capture_output=True,
+                                         text=True, timeout=5)
+                    # llama_print_build_info() writes "version: <build> (...)" to STDERR,
+                    # not stdout, so read BOTH or the probe silently finds nothing.
+                    out = (res.stdout or "") + (res.stderr or "")
+                    m = re.search(r"^version:\s*(.+)$", out, re.M)
+                    if m:
+                        ver = m.group(1).strip()
+                    else:
+                        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                        ver = lines[0] if lines else ""
+                except Exception:
+                    ver = ""
+        _LOCAL_BUILD = ver
+    return _LOCAL_BUILD
+
+
+def _nv_num(x):
+    """A number out of nvidia-smi, or None.
+
+    Mining and compute cards return [N/A] for fields the driver does not expose --
+    power.draw and clocks.sm especially. The old code did int(float(f[i])) across every
+    field at once, so ONE unreadable field raised, the bare except swallowed it, and the
+    whole GPU panel went blank rather than showing the fields it could read. Read each
+    field on its own and keep the ones that parse.
+    """
+    x = (x or "").strip()
+    if not x or x.startswith("[") or x.lower() in ("n/a", "unknown", "not supported"):
+        return None
+    try:
+        return float(x)
+    except ValueError:
+        return None
+
+
 class Hardware:
     """AMD / NVIDIA / Intel GPU + CPU + RAM, best-effort. Missing pieces stay None."""
 
     def __init__(self):
         self.vendor = None
         self.gpu_name = None
+        self.gpu_names = []          # every card nvidia-smi reports, not just the first
         self.card = None
         self.nv = None
         self.cpu_hwmon = _hwmon("k10temp") or _hwmon("coretemp") or _hwmon("zenpower")
@@ -654,8 +719,10 @@ class Hardware:
             try:
                 out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
                                      capture_output=True, text=True, timeout=3).stdout.strip()
-                if out:
-                    self.vendor, self.gpu_name = "nvidia", out.splitlines()[0]
+                names = [l.strip() for l in out.splitlines() if l.strip()]
+                if names:
+                    self.vendor, self.gpu_names = "nvidia", names
+                    self.gpu_name = names[0]
             except Exception:
                 pass
 
@@ -685,7 +752,7 @@ class Hardware:
         return "AMD GPU"
 
     def sample(self):
-        d = {"vendor": self.vendor, "gpu_name": self.gpu_name,
+        d = {"vendor": self.vendor, "gpu_name": self.gpu_name, "gpus": [],
              "busy": None, "mem_used": None, "mem_total": None, "mem_label": None,
              "power": None, "temp": None, "sclk": None, "mclk": None,
              "cpu_temp": None, "ram_used": None, "ram_total": None, "load": None,
@@ -722,10 +789,28 @@ class Hardware:
                 q = "utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu,clocks.sm"
                 out = subprocess.run(["nvidia-smi", "--query-gpu=" + q, "--format=csv,noheader,nounits"],
                                      capture_output=True, text=True, timeout=4).stdout.strip()
-                f = [x.strip() for x in out.splitlines()[0].split(",")]
-                d.update(busy=int(float(f[0])), mem_used=int(float(f[1])) * 1048576,
-                         mem_total=int(float(f[2])) * 1048576, mem_label="VRAM",
-                         power=float(f[3]), temp=float(f[4]), sclk=int(float(f[5])))
+                gpus = []
+                for line in out.splitlines():
+                    f = [x.strip() for x in line.split(",")]
+                    if len(f) < 6:
+                        continue
+                    bu, mu, mt, sc = _nv_num(f[0]), _nv_num(f[1]), _nv_num(f[2]), _nv_num(f[5])
+                    gpus.append({
+                        "name": self.gpu_names[len(gpus)] if len(gpus) < len(self.gpu_names) else None,
+                        "busy": int(bu) if bu is not None else None,
+                        "mem_used": int(mu * 1048576) if mu is not None else None,
+                        "mem_total": int(mt * 1048576) if mt is not None else None,
+                        "power": _nv_num(f[3]),
+                        "temp": _nv_num(f[4]),
+                        "sclk": int(sc) if sc is not None else None,
+                    })
+                if gpus:
+                    d["gpus"] = gpus
+                    # The single-GPU keys describe the FIRST card, so the memory trend,
+                    # the hints and every existing reader keep working unchanged.
+                    g0 = gpus[0]
+                    d.update(busy=g0["busy"], mem_used=g0["mem_used"], mem_total=g0["mem_total"],
+                             mem_label="VRAM", power=g0["power"], temp=g0["temp"], sclk=g0["sclk"])
             except Exception:
                 pass
 
@@ -825,6 +910,16 @@ class App:
         except Exception:
             return None
 
+    def _local_target(self):
+        """Whether --host points at this machine.
+
+        The build fallbacks read a LOCAL binary, so they may only stand in for the
+        server's own build when the server is here. Doing it for a remote --host would
+        report this machine's llama.cpp as the server's.
+        """
+        h = (getattr(self.args, "host", "") or "").strip().lower()
+        return h in ("", "127.0.0.1", "localhost", "::1", "[::1]")
+
     # --- how the engine is running ----------------------------------------------------
     def _caps(self, engine, model):
         """How this model is running, from whichever source that engine publishes.
@@ -885,6 +980,14 @@ class App:
         out["engine"] = eng
         out["models"] = ms
         out["loaded"] = loaded
+        # The server's OWN build, when it reports one: /props build_info, which is right
+        # for a remote box too. Empty means it did not say, and the header then falls
+        # back to a LOCAL source -- but only if the server is this machine.
+        props_get = getattr(self.srv, "props", None)
+        try:
+            out["build"] = str((props_get() or {}).get("build_info") or "") if props_get else ""
+        except ServerError:
+            out["build"] = ""
         # Never fall back to ms[0]: in router mode naming a model forces a LOAD, so
         # an idle model here would evict a resident one (see active_model()).
         out["active"] = loaded[0] if loaded else None
@@ -1213,7 +1316,11 @@ class App:
         loaded = snap.get("loaded") or []
         hw = snap.get("hw") or {}
         sc = snap.get("scalars") or {}
-        ver = _rd("/opt/llama.cpp/VERSION", str, "") or ""
+        # The build to show: the server's own report first (right even for a remote
+        # box), then a LOCAL source -- but only when the server is this machine.
+        ver = snap.get("build") or ""
+        if not ver and self._local_target():
+            ver = local_llama_build()
         head = "llamacpp-top %s" % __version__
         up = (time.clock_gettime(time.CLOCK_MONOTONIC) - self.svc_start) if self.svc_start else snap.get("uptime", 0)
         if (snap.get("engine") or LLAMACPP) == GUFO:
@@ -1427,7 +1534,36 @@ class App:
 
         # --- hardware
         hbody = []
-        if hw.get("gpu_name"):
+        gpus = hw.get("gpus") or []
+        if len(gpus) > 1:
+            # One block per card. The single-GPU layout below describes GPU 0 only, so on
+            # a multi-GPU box it hid every other card -- and their VRAM, load and power are
+            # the whole reason to look at such a box.
+            for i, g in enumerate(gpus):
+                hbody.append("  GPU%d %s" % (i, g.get("name") or "?"))
+                bits = []
+                if g.get("busy") is not None:
+                    col = p.red if g["busy"] > 85 else (p.yellow if g["busy"] > 40 else p.green)
+                    bits.append("load %s %3d%%" % (bar(g["busy"] / 100, 10, p, col), g["busy"]))
+                if g.get("mem_used") is not None and g.get("mem_total"):
+                    frac = g["mem_used"] / g["mem_total"]
+                    col = p.red if frac > 0.9 else (p.yellow if frac > 0.7 else p.green)
+                    bits.append("VRAM %s %s / %s" % (bar(frac, 10, p, col),
+                                gib(g["mem_used"]).strip(), gib(g["mem_total"]).strip()))
+                hbody.append("    " + "   ".join(bits))
+                tail = []
+                if g.get("power") is not None:
+                    tail.append(p.paint("%.1f W" % g["power"], p.byellow))
+                if g.get("temp") is not None:
+                    tail.append(p.paint("%.0f\u00b0C" % g["temp"], p.red if g["temp"] > 85 else p.green))
+                if g.get("sclk"):
+                    tail.append("%d MHz" % g["sclk"])
+                if tail:
+                    hbody.append("    " + "  \u00b7  ".join(tail))
+            if len(self.hist["mem"]) > 1 and hw.get("mem_used"):
+                hbody.append("  hist  %s %s" % (spark(list(self.hist["mem"]), width=18),
+                                                p.paint("GPU0 memory trend", p.grey)))
+        elif hw.get("gpu_name"):
             hbody.append("  GPU   %s" % hw["gpu_name"])
             if hw.get("busy") is not None:
                 col = p.red if hw["busy"] > 85 else (p.yellow if hw["busy"] > 40 else p.green)

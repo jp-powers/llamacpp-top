@@ -1093,5 +1093,324 @@ class TestLogAgeAcceptsGufoTimestamps(unittest.TestCase):
         self.assertIsNone(lt.log_age("no timestamp here", 100))
 
 
+# --------------------------------------------------------------------------------------
+# single-model servers (issue #1, fixed 2026-12-27)
+# --------------------------------------------------------------------------------------
+
+class TestSingleModelServer(unittest.TestCase):
+    """A plain `llama-server -m model.gguf` publishes NO status on /v1/models.
+
+    The field is something the ROUTER adds: llama.cpp's single-model handler builds
+    id/aliases/tags/object/architecture/created/owned_by/meta and nothing else, while
+    the router's handler always emits status. Reading that absence as "unloaded" gated
+    off the Slots and Throughput panels on every single-model server.
+    """
+
+    # exactly the fields the single-model handler emits -- no status key
+    ONE = {"id": "Qwen4-35B-A3B-UD-Q4_K_XL", "object": "model", "created": 1798364900,
+           "owned_by": "llamacpp", "architecture": {"input_modalities": ["text"]},
+           "meta": {"n_ctx": 262144}}
+
+    def test_a_model_with_no_status_is_running(self):
+        self.assertTrue(lt.is_loaded(lt.LLAMACPP, self.ONE))
+
+    def test_the_router_states_still_decide(self):
+        self.assertTrue(lt.is_loaded(lt.LLAMACPP, {"id": "m", "status": {"value": "loaded"}}))
+        self.assertFalse(lt.is_loaded(lt.LLAMACPP, {"id": "m", "status": {"value": "unloaded"}}))
+        self.assertFalse(lt.is_loaded(lt.LLAMACPP, {"id": "m", "status": {"value": "loading"}}))
+
+    def test_gufo_is_unaffected(self):
+        self.assertTrue(lt.is_loaded(lt.GUFO, {"id": "m"}))
+
+    def test_poll_collects_the_single_model_and_its_slots(self):
+        """The whole point: the panels must come back for a status-less server."""
+        app = make_app("--no-log")
+
+        class Fake:
+            def models(self):
+                return [TestSingleModelServer.ONE]
+
+            def metrics(self, model=None):
+                return "llamacpp:tokens_predicted_total 10\n"
+
+            def slots(self, model=None):
+                return [{"id": 0, "n_ctx": 262144, "n_prompt_tokens": 5,
+                         "is_processing": False, "next_token": []}]
+
+        app.srv = Fake()
+        out = app.poll()
+        self.assertIsNone(out["error"])
+        self.assertEqual([m["id"] for m in out["resident"]], ["Qwen4-35B-A3B-UD-Q4_K_XL"])
+        self.assertEqual(out["slots"][0]["n_ctx"], 262144)
+        self.assertIn("Slots", app.render(out, app.rates(out)))
+
+
+# --------------------------------------------------------------------------------------
+# the build in the header (issue #3, fixed 2026-12-27)
+# --------------------------------------------------------------------------------------
+
+class TestBuildVersion(unittest.TestCase):
+    """The header's build comes from the SERVER when it reports one.
+
+    /props build_info is right for a remote box; /opt/llama.cpp/VERSION and
+    `llama-server --version` describe the LOCAL binary, so they may only stand in when
+    the server IS this machine.
+    """
+
+    class Fake:
+        def __init__(self, build):
+            self._b = build
+
+        def models(self):
+            return [{"id": "m", "status": {"value": "loaded"}}]
+
+        def metrics(self, model=None):
+            return ""
+
+        def slots(self, model=None):
+            return []
+
+        def props(self):
+            return {"build_info": self._b} if self._b else {}
+
+    def _app(self, build, *extra):
+        app = make_app("--no-log", *extra)
+        app.srv = self.Fake(build)
+        return app
+
+    def test_poll_records_the_servers_own_build(self):
+        self.assertEqual(self._app("b13713-abcdef").poll()["build"], "b13713-abcdef")
+
+    def test_the_header_shows_the_servers_build(self):
+        app = self._app("b13713-abcdef")
+        out = app.poll()
+        self.assertIn("llama.cpp b13713-abcdef",
+                      app.render_parts(out, app.rates(out))[0][0])
+
+    def test_a_remote_host_never_borrows_the_local_binary(self):
+        app = self._app("", "--host", "10.0.0.5")
+        out = app.poll()
+        self.assertFalse(app._local_target())
+        self.assertNotIn("llama.cpp", app.render_parts(out, app.rates(out))[0][0])
+
+    def test_a_local_host_falls_back_to_the_local_binary(self):
+        app = self._app("")
+        out = app.poll()
+        self.assertTrue(app._local_target())
+        old = lt.local_llama_build
+        lt.local_llama_build = lambda: "b99999-local"
+        try:
+            head = app.render_parts(out, app.rates(out))[0][0]
+        finally:
+            lt.local_llama_build = old
+        self.assertIn("llama.cpp b99999-local", head)
+
+    def test_local_build_prefers_the_version_file(self):
+        old_rd, old_cache = lt._rd, lt._LOCAL_BUILD
+        lt._rd = lambda path, cast, default: "b12345-from-file"
+        lt._LOCAL_BUILD = None
+        try:
+            self.assertEqual(lt.local_llama_build(), "b12345-from-file")
+        finally:
+            lt._rd, lt._LOCAL_BUILD = old_rd, old_cache
+
+    def test_local_build_falls_back_to_llama_server_version(self):
+        """The reporter's case: no /opt/llama.cpp/VERSION, binary under /usr/local/bin."""
+        old_rd, old_cache = lt._rd, lt._LOCAL_BUILD
+        old_sh, old_sp = lt.shutil, lt.subprocess
+
+        class _Sh:
+            @staticmethod
+            def which(name):
+                return "/usr/local/bin/llama-server"
+
+        class _R:
+            # llama_print_build_info() writes to STDERR -- verified against a real
+            # llama-server b13729, whose --version prints nothing at all on stdout.
+            stdout = ""
+            stderr = "version: 1.2.0-dev (build 13713, abcdef)\n"
+
+        class _Sp:
+            @staticmethod
+            def run(*a, **k):
+                return _R()
+
+        lt._rd = lambda path, cast, default: ""
+        lt._LOCAL_BUILD = None
+        lt.shutil, lt.subprocess = _Sh, _Sp
+        try:
+            self.assertEqual(lt.local_llama_build(), "1.2.0-dev (build 13713, abcdef)")
+        finally:
+            lt._rd, lt._LOCAL_BUILD, lt.shutil, lt.subprocess = old_rd, old_cache, old_sh, old_sp
+
+    def test_no_binary_and_no_file_is_unknown_not_an_error(self):
+        old_rd, old_cache = lt._rd, lt._LOCAL_BUILD
+        old_sh = lt.shutil
+
+        class _Sh:
+            @staticmethod
+            def which(name):
+                return None
+
+        lt._rd = lambda path, cast, default: ""
+        lt._LOCAL_BUILD = None
+        lt.shutil = _Sh
+        try:
+            self.assertEqual(lt.local_llama_build(), "")
+        finally:
+            lt._rd, lt._LOCAL_BUILD, lt.shutil = old_rd, old_cache, old_sh
+
+
+# --------------------------------------------------------------------------------------
+# multi-GPU NVIDIA (issue #1, fixed 2026-12-27)
+# --------------------------------------------------------------------------------------
+
+class TestMultiGpuNvidia(unittest.TestCase):
+    """A two-GPU box must show BOTH cards, and one [N/A] must not blank the panel.
+
+    nvidia-smi returns one CSV line per card. The old code read splitlines()[0] and did
+    int(float(f[i])) across every field at once, so a second card was invisible and a
+    single [N/A] -- routine on CMP mining cards for power.draw / clocks.sm -- raised,
+    the bare except swallowed it, and the whole GPU panel went empty.
+    """
+
+    NAMES = "NVIDIA CMP 70HX\nNVIDIA CMP 40HX\n"
+    CSV = ("42, 3060, 8192, 118.4, 61, 1410\n"
+           "0, 200, 8192, [N/A], 38, [N/A]\n")
+
+    def test_nv_num_reads_numbers_and_rejects_na(self):
+        self.assertEqual(lt._nv_num("42"), 42.0)
+        self.assertEqual(lt._nv_num(" 118.4 "), 118.4)
+        self.assertIsNone(lt._nv_num("[N/A]"))
+        self.assertIsNone(lt._nv_num("N/A"))
+        self.assertIsNone(lt._nv_num(""))
+        self.assertIsNone(lt._nv_num(None))
+
+    @unittest.skipIf(bool(lt.glob.glob("/sys/class/drm/card[0-9]*/device/gpu_busy_percent")),
+                     "this host has an AMD GPU, so _detect() would take the AMD path")
+    def test_detect_keeps_every_card(self):
+        old_sh, old_sp = lt.shutil, lt.subprocess
+
+        class _Sh:
+            @staticmethod
+            def which(name):
+                return "/usr/bin/nvidia-smi"
+
+        class _R:
+            stdout = self.NAMES
+
+        class _Sp:
+            @staticmethod
+            def run(*a, **k):
+                return _R()
+
+        lt.shutil, lt.subprocess = _Sh, _Sp
+        try:
+            hw = lt.Hardware()
+        finally:
+            lt.shutil, lt.subprocess = old_sh, old_sp
+        self.assertEqual(hw.vendor, "nvidia")
+        self.assertEqual(hw.gpu_names, ["NVIDIA CMP 70HX", "NVIDIA CMP 40HX"])
+        self.assertEqual(hw.gpu_name, "NVIDIA CMP 70HX")     # first card, for compat
+
+    def _hw(self, names):
+        hw = lt.Hardware.__new__(lt.Hardware)                # skip __init__'s probing
+        hw.vendor, hw.gpu_names, hw.gpu_name = "nvidia", names, names[0]
+        hw.card, hw.nv, hw.cpu_hwmon = None, None, None
+        return hw
+
+    def _sample(self, names, csv):
+        hw = self._hw(names)
+        old_sp = lt.subprocess
+
+        class _R:
+            stdout = csv
+
+        class _Sp:
+            @staticmethod
+            def run(*a, **k):
+                return _R()
+
+        lt.subprocess = _Sp
+        try:
+            return hw.sample()
+        finally:
+            lt.subprocess = old_sp
+
+    def test_sample_parses_every_card_and_survives_na(self):
+        d = self._sample(["NVIDIA CMP 70HX", "NVIDIA CMP 40HX"], self.CSV)
+        self.assertEqual([g["name"] for g in d["gpus"]],
+                         ["NVIDIA CMP 70HX", "NVIDIA CMP 40HX"])
+        self.assertEqual(d["gpus"][0]["busy"], 42)
+        self.assertEqual(d["gpus"][0]["power"], 118.4)
+        self.assertEqual(d["gpus"][0]["sclk"], 1410)
+        # card 1's unreadable fields are None -- not a blank panel
+        self.assertIsNone(d["gpus"][1]["power"])
+        self.assertIsNone(d["gpus"][1]["sclk"])
+        self.assertEqual(d["gpus"][1]["temp"], 38.0)
+        self.assertEqual(d["gpus"][1]["mem_total"], 8192 * 1048576)
+        # the single-GPU keys still describe card 0
+        self.assertEqual(d["busy"], 42)
+        self.assertEqual(d["mem_label"], "VRAM")
+
+    def test_a_card_with_no_name_is_not_an_exception(self):
+        d = self._sample(["NVIDIA CMP 70HX"], self.CSV)       # 2 lines, 1 known name
+        self.assertEqual(len(d["gpus"]), 2)
+        self.assertIsNone(d["gpus"][1]["name"])
+
+    def _render(self, gpus):
+        app = make_app("--no-log")
+
+        class Fake:
+            def models(self):
+                return [{"id": "m", "status": {"value": "loaded"}}]
+
+            def metrics(self, model=None):
+                return ""
+
+            def slots(self, model=None):
+                return []
+
+            def props(self):
+                return {}
+
+        app.srv = Fake()
+        out = app.poll()
+        out["hw"]["gpus"] = gpus
+        out["hw"]["gpu_name"] = gpus[0].get("name") if gpus else None
+        return app.render(out, app.rates(out))
+
+    def test_the_panel_draws_one_block_per_card(self):
+        text = self._render([
+            {"name": "NVIDIA CMP 70HX", "busy": 42, "mem_used": 3060 * 1048576,
+             "mem_total": 8192 * 1048576, "power": 118.4, "temp": 61, "sclk": 1410},
+            {"name": "NVIDIA CMP 40HX", "busy": 0, "mem_used": 200 * 1048576,
+             "mem_total": 8192 * 1048576, "power": None, "temp": 38, "sclk": None},
+        ])
+        self.assertIn("GPU0 NVIDIA CMP 70HX", text)
+        self.assertIn("GPU1 NVIDIA CMP 40HX", text)
+        self.assertIn("118.4 W", text)
+        self.assertIn("61", text)
+
+    def test_one_card_keeps_the_plain_single_gpu_layout(self):
+        text = self._render([
+            {"name": "NVIDIA CMP 70HX", "busy": 42, "mem_used": 3060 * 1048576,
+             "mem_total": 8192 * 1048576, "power": 118.4, "temp": 61, "sclk": 1410},
+        ])
+        self.assertIn("GPU   NVIDIA CMP 70HX", text)
+        self.assertNotIn("GPU0", text)
+
+    def test_the_panel_is_never_blank_when_a_field_is_missing(self):
+        """The regression: one [N/A] used to empty the whole panel."""
+        text = self._render([
+            {"name": "NVIDIA CMP 70HX", "busy": None, "mem_used": None,
+             "mem_total": None, "power": None, "temp": 38, "sclk": None},
+            {"name": "NVIDIA CMP 40HX", "busy": None, "mem_used": None,
+             "mem_total": None, "power": None, "temp": None, "sclk": None},
+        ])
+        self.assertIn("NVIDIA CMP 70HX", text)
+        self.assertNotIn("no GPU telemetry found", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
