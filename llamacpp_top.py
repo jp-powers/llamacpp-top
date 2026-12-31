@@ -862,13 +862,24 @@ class Hardware:
                         gtt_used += int(m_gtt.group(1)) * 1024
                 except Exception:
                     continue
+            vram_total = None
+            try:
+                slot = os.path.basename(os.path.realpath(self.card))
+                sc_path = f"/sys/kernel/debug/dri/{slot}/tile0/gt0/vf/self_config"
+                with open(sc_path, "r") as f:
+                    m_tot = re.search(r"^LMEM size:\s*(\d+)", f.read(), re.M)
+                    if m_tot:
+                        vram_total = int(m_tot.group(1))
+            except Exception:
+                pass
+
             if vram_used > 0 or gtt_used > 0:
                 d.update(
                     mem_used=vram_used,
-                    mem_total=None,
+                    mem_total=vram_total,
                     mem_label="VRAM",
                     vram_used=vram_used,
-                    vram_total=None,
+                    vram_total=vram_total,
                 )
 
         if self.cpu_hwmon:
